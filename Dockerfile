@@ -21,6 +21,9 @@ RUN find src -type f -exec touch {} + \
 # ---- runtime ----------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
 
+# Set by BuildKit for multi-platform builds; selects the Python driver variant.
+ARG TARGETARCH
+
 # ca-certificates: outbound HTTPS to Open Food Facts / USDA.
 # sqlite3: first-boot schema creation in the entrypoint.
 # curl: container healthcheck.
@@ -38,8 +41,22 @@ COPY --from=builder /build/target/release/food-db /usr/local/bin/food-db
 # Bundled Postgres -> SQLite migration, available as `food-db-migrate` so a
 # deploy can refresh the catalogue in place (Docker, Fly, any container host).
 COPY migration-tool /app/migration-tool
+
+# psycopg's binary wheels are not published for 32-bit ARM (linux/arm/v7), so
+# that platform uses the pure-Python psycopg, which loads Debian's libpq at
+# runtime instead of bundling one.
+RUN if [ "$TARGETARCH" = "arm" ]; then \
+        apt-get update \
+        && apt-get install -y --no-install-recommends libpq5 \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi
+
 RUN python3 -m venv /opt/migrate \
-    && /opt/migrate/bin/pip install --no-cache-dir -r /app/migration-tool/requirements.txt \
+    && if [ "$TARGETARCH" = "arm" ]; then \
+        /opt/migrate/bin/pip install --no-cache-dir psycopg python-dotenv; \
+    else \
+        /opt/migrate/bin/pip install --no-cache-dir -r /app/migration-tool/requirements.txt; \
+    fi \
     && chown -R app:app /app/migration-tool
 
 # Both scripts on PATH: `entrypoint.sh` for the server, `food-db-migrate` for

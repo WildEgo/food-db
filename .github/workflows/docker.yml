@@ -32,11 +32,11 @@ jobs:
       - name: Resolve image name
         run: echo "IMAGE=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
 
-      # arm64 is built under emulation, which needs the binfmt handlers.
+      # arm64 and arm/v7 are built under emulation, which needs binfmt handlers.
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
         with:
-          platforms: arm64
+          platforms: arm,arm64
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -68,8 +68,9 @@ jobs:
         with:
           context: .
           # amd64 for Fly.io/typical servers, arm64 for Raspberry Pi 3+ (and
-          # Apple silicon). The arm64 build runs emulated, so it is slower.
-          platforms: linux/amd64,linux/arm64
+          # Apple silicon), arm/v7 for 32-bit Raspberry Pi OS. The ARM builds
+          # run emulated, so they are slower.
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
