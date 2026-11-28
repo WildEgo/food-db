@@ -12,6 +12,16 @@
 # bundles the migration tool as `food-db-migrate`; it writes to the data volume):
 #   docker compose run --rm -e SUPABASE_DATABASE_URL=... api food-db-migrate
 #
+# Optional off-site backups: the `litestream` service (profile `backup`)
+# replicates the catalogue to every bucket configured in `.env` — Tigris,
+# Filebase and Supabase Storage are supported out of the box:
+#   docker compose --profile backup up -d
+# Restore into the volume (the API must be stopped, or it keeps writing; note
+# --no-deps, otherwise `run` starts the API again through depends_on):
+#   docker compose stop api
+#   docker compose --profile backup run --rm --no-deps litestream restore filebase
+#   docker compose start api
+#
 # Seeding an existing catalogue: stop the stack and copy a prepared SQLite file
 # into the volume, e.g.
 #   docker compose down
@@ -39,6 +49,41 @@ services:
       timeout: 3s
       retries: 3
       start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Optional: replicates /data/nutrition.db to each configured destination.
+  # Litestream allows one replica per database, so every destination runs as
+  # its own process inside this container (see docker/litestream-entrypoint.sh).
+  litestream:
+    profiles: ["backup"]
+    image: litestream/litestream:0.5
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    # Same uid as the API, so it can read the WAL and checkpoint the database.
+    user: "10001:10001"
+    entrypoint: ["/bin/bash", "/opt/food-db/litestream-entrypoint.sh"]
+    volumes:
+      - food-db-data:/data
+      - ./docker:/opt/food-db:ro
+    environment:
+      DB_PATH: /data/nutrition.db
+      LITESTREAM_DESTINATIONS: ${LITESTREAM_DESTINATIONS:-tigris filebase supabase}
+      TIGRIS_ACCESS_KEY_ID: ${TIGRIS_ACCESS_KEY_ID:-}
+      TIGRIS_SECRET_ACCESS_KEY: ${TIGRIS_SECRET_ACCESS_KEY:-}
+      TIGRIS_BUCKET: ${TIGRIS_BUCKET:-}
+      FILEBASE_ACCESS_KEY_ID: ${FILEBASE_ACCESS_KEY_ID:-}
+      FILEBASE_SECRET_ACCESS_KEY: ${FILEBASE_SECRET_ACCESS_KEY:-}
+      FILEBASE_BUCKET: ${FILEBASE_BUCKET:-}
+      SUPABASE_ACCESS_KEY_ID: ${SUPABASE_ACCESS_KEY_ID:-}
+      SUPABASE_SECRET_ACCESS_KEY: ${SUPABASE_SECRET_ACCESS_KEY:-}
+      SUPABASE_BUCKET: ${SUPABASE_BUCKET:-}
+      SUPABASE_ENDPOINT: ${SUPABASE_ENDPOINT:-}
     logging:
       driver: json-file
       options:
