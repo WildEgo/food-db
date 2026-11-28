@@ -2,11 +2,11 @@ use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ConnectionTrait, DatabaseBackend::Sqlite,
     DatabaseConnection, DbErr, EntityTrait, FromQueryResult, Statement, TransactionTrait, Value,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::ToSchema;
 
 use crate::{
-    entities::ingredients,
+    entities::{ingredients, nutrients},
     sql,
     utils::{clean_food_barcode, fts_query},
 };
@@ -138,12 +138,7 @@ impl From<IngredientDetailResponse> for FindIngredientResponse {
 }
 
 impl PaginatedIngredients {
-    pub fn new(
-        data: Vec<FindIngredientResponse>,
-        total: i64,
-        page: i64,
-        per_page: i64,
-    ) -> Self {
+    pub fn new(data: Vec<FindIngredientResponse>, total: i64, page: i64, per_page: i64) -> Self {
         Self {
             data,
             pagination: PaginationMeta::new(total, page, per_page),
@@ -395,8 +390,11 @@ pub async fn find_by_id(
     locale: &str,
     id: i64,
 ) -> Result<Option<FindIngredientResponse>, DbErr> {
-    let stmt = Statement::from_sql_and_values(Sqlite, sql::INGREDIENT_BY_ID, [locale.into(), id.into()]);
-    FindIngredientResponse::find_by_statement(stmt).one(db).await
+    let stmt =
+        Statement::from_sql_and_values(Sqlite, sql::INGREDIENT_BY_ID, [locale.into(), id.into()]);
+    FindIngredientResponse::find_by_statement(stmt)
+        .one(db)
+        .await
 }
 
 /// Fetch a single ingredient together with its full nutrient breakdown.
@@ -427,11 +425,7 @@ pub async fn find_detail_by_id(
 }
 
 /// Runs a `SELECT COUNT(*) AS total` query.
-async fn count_rows(
-    db: &DatabaseConnection,
-    sql: &str,
-    values: Vec<Value>,
-) -> Result<i64, DbErr> {
+async fn count_rows(db: &DatabaseConnection, sql: &str, values: Vec<Value>) -> Result<i64, DbErr> {
     let stmt = Statement::from_sql_and_values(Sqlite, sql, values);
     let row = db.query_one_raw(stmt).await?;
 
@@ -472,10 +466,7 @@ pub async fn find(
     let nutrient_values = filters.nutrient_values();
 
     // Barcodes keep their exact-match lookup.
-    if let Some(barcode) = search
-        .as_deref()
-        .and_then(|s| clean_food_barcode(s, true))
-    {
+    if let Some(barcode) = search.as_deref().and_then(|s| clean_food_barcode(s, true)) {
         let mut count_values: Vec<Value> = vec![barcode.clone().into(), brand.clone()];
         count_values.extend(nutrient_values.iter().cloned());
         let total = count_rows(db, sql::INGREDIENTS_BARCODE_COUNT, count_values).await?;
@@ -493,7 +484,9 @@ pub async fn find(
             sql::INGREDIENTS_BARCODE.replace("/*ORDER_BY*/", &filters.order_clause("i.id ASC")),
             values,
         );
-        let rows = FindIngredientResponse::find_by_statement(stmt).all(db).await?;
+        let rows = FindIngredientResponse::find_by_statement(stmt)
+            .all(db)
+            .await?;
 
         return Ok(PaginatedIngredients::new(rows, total, page, per_page));
     }
@@ -545,11 +538,12 @@ pub async fn find(
             values.extend(nutrient_values.iter().cloned());
             let stmt = Statement::from_sql_and_values(
                 Sqlite,
-                sql::INGREDIENTS_LIST
-                    .replace("/*ORDER_BY*/", &filters.order_clause("i.id ASC")),
+                sql::INGREDIENTS_LIST.replace("/*ORDER_BY*/", &filters.order_clause("i.id ASC")),
                 values,
             );
-            let rows = FindIngredientResponse::find_by_statement(stmt).all(db).await?;
+            let rows = FindIngredientResponse::find_by_statement(stmt)
+                .all(db)
+                .await?;
 
             (total, rows)
         }
@@ -649,7 +643,8 @@ pub async fn create(
         }
     }
 
-    let locale = normalise_locale(payload.locale.as_deref(), default_locale)?;
+    let locale = normalise_locale(payload.locale.as_deref(), default_locale)
+        .map_err(CreateIngredientError::Invalid)?;
 
     let barcode = match trim_optional(payload.barcode) {
         Some(raw) => Some(clean_food_barcode(&raw, true).ok_or_else(|| {
@@ -717,6 +712,306 @@ pub async fn create(
         })
 }
 
+/// Payload for `PATCH /ingredients/{id}`. Every field is optional: omitted
+/// fields keep their current value, while `null` clears `brand`/`barcode` and
+/// removes a nutrient amount.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct UpdateIngredientRequest {
+    /// New localized name. Only the row for `locale` is changed; other
+    /// translations are left alone.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Locale of `name`, defaults to the request's `Accept-Language`. A locale
+    /// without a name yet is added.
+    #[serde(default)]
+    pub locale: Option<String>,
+    /// New brand; `null` or an empty string clears it.
+    #[serde(default, deserialize_with = "deserialize_some")]
+    #[schema(value_type = Option<String>)]
+    pub brand: Option<Option<String>>,
+    /// New GTIN-8/12/13/14 barcode; `null` or an empty string clears it.
+    #[serde(default, deserialize_with = "deserialize_some")]
+    #[schema(value_type = Option<String>)]
+    pub barcode: Option<Option<String>>,
+    /// Energy per 100 g, in kcal.
+    pub kcal: Option<f64>,
+    /// Protein per 100 g, in grams.
+    pub protein: Option<f64>,
+    /// Carbohydrates per 100 g, in grams.
+    pub carbs: Option<f64>,
+    /// Fat per 100 g, in grams.
+    pub fat: Option<f64>,
+    /// Fiber per 100 g, in grams.
+    pub fiber: Option<f64>,
+    /// Nutrient amounts to set, or to remove by sending `"amount": null`.
+    pub nutrients: Option<Vec<UpdateNutrientRequest>>,
+}
+
+/// One nutrient amount in an update payload.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct UpdateNutrientRequest {
+    /// Nutrient id, as returned in an ingredient's `nutrients` list.
+    pub id: String,
+    /// New amount; `null` removes the nutrient from the ingredient. Omitting
+    /// the field entirely is an error.
+    #[serde(deserialize_with = "deserialize_some")]
+    #[schema(value_type = Option<f64>)]
+    pub amount: Option<Option<f64>>,
+    /// Unit of the amount, defaults to the nutrient's default unit.
+    pub unit: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum UpdateIngredientError {
+    Invalid(String),
+    NotFound(String),
+    BarcodeExists(String),
+    Db(DbErr),
+}
+
+impl From<DbErr> for UpdateIngredientError {
+    fn from(err: DbErr) -> Self {
+        UpdateIngredientError::Db(err)
+    }
+}
+
+/// Treats a present field as `Some(value)` even when it is `null`, so updates
+/// can tell "leave unchanged" (absent) from "clear" (`null`).
+fn deserialize_some<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+const MAX_UNIT_CHARS: usize = 32;
+
+/// Applies a partial update to an ingredient: names, brand, barcode, macros and
+/// individual nutrient amounts. Returns the ingredient in the same shape as
+/// `GET /ingredients/{id}`, named in the updated locale when a name was set.
+pub async fn update(
+    db: &DatabaseConnection,
+    default_locale: &str,
+    id: i64,
+    payload: UpdateIngredientRequest,
+) -> Result<IngredientDetailResponse, UpdateIngredientError> {
+    let existing = ingredients::Entity::find_by_id(id)
+        .one(db)
+        .await?
+        .ok_or_else(|| UpdateIngredientError::NotFound(format!("Ingredient {id} not found")))?;
+
+    let name = match payload.name.as_deref().map(str::trim) {
+        Some(name) if name.is_empty() => {
+            return Err(UpdateIngredientError::Invalid(
+                "name must not be empty".into(),
+            ));
+        }
+        Some(name) if name.chars().count() > MAX_NAME_CHARS => {
+            return Err(UpdateIngredientError::Invalid(format!(
+                "name must be at most {MAX_NAME_CHARS} characters"
+            )));
+        }
+        Some(name) => Some(name.to_owned()),
+        None => None,
+    };
+
+    let locale = normalise_locale(payload.locale.as_deref(), default_locale)
+        .map_err(UpdateIngredientError::Invalid)?;
+
+    let brand = payload.brand.map(|brand| trim_optional(brand));
+    if brand
+        .as_ref()
+        .and_then(|brand| brand.as_ref())
+        .is_some_and(|brand| brand.chars().count() > MAX_BRAND_CHARS)
+    {
+        return Err(UpdateIngredientError::Invalid(format!(
+            "brand must be at most {MAX_BRAND_CHARS} characters"
+        )));
+    }
+
+    let barcode_provided = payload.barcode.is_some();
+    let barcode = match payload.barcode {
+        Some(barcode) => match trim_optional(barcode) {
+            Some(raw) => Some(clean_food_barcode(&raw, true).ok_or_else(|| {
+                UpdateIngredientError::Invalid(format!(
+                    "barcode \"{raw}\" is not a valid GTIN-8/12/13/14"
+                ))
+            })?),
+            None => None,
+        },
+        None => None,
+    };
+
+    if barcode_provided && barcode != existing.barcode {
+        if let Some(barcode) = &barcode {
+            if barcode_taken_by_other(db, barcode, id).await? {
+                return Err(UpdateIngredientError::BarcodeExists(format!(
+                    "an ingredient with barcode {barcode} already exists"
+                )));
+            }
+        }
+    }
+
+    for (field, value) in [
+        ("kcal", payload.kcal),
+        ("protein", payload.protein),
+        ("carbs", payload.carbs),
+        ("fat", payload.fat),
+        ("fiber", payload.fiber),
+    ] {
+        if value.is_some_and(|value| !value.is_finite() || value < 0.0) {
+            return Err(UpdateIngredientError::Invalid(format!(
+                "{field} must be a finite, non-negative number"
+            )));
+        }
+    }
+
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let txn = db.begin().await?;
+
+    let name_changed = name.is_some();
+    let mut ingredient = ingredients::ActiveModel {
+        id: Set(id),
+        updated_at: Set(now),
+        ..Default::default()
+    };
+
+    if let Some(brand) = brand {
+        ingredient.brand = Set(brand);
+    }
+
+    if barcode_provided {
+        ingredient.barcode = Set(barcode);
+    }
+
+    for (value, column) in [
+        (payload.kcal, &mut ingredient.kcal),
+        (payload.protein, &mut ingredient.protein),
+        (payload.carbs, &mut ingredient.carbs),
+        (payload.fat, &mut ingredient.fat),
+        (payload.fiber, &mut ingredient.fiber),
+    ] {
+        if let Some(value) = value {
+            *column = Set(Some(value));
+        }
+    }
+
+    ingredient.update(&txn).await?;
+
+    if let Some(name) = name {
+        txn.execute_raw(Statement::from_sql_and_values(
+            Sqlite,
+            sql::UPSERT_INGREDIENT_LOCALE,
+            [id.into(), locale.clone().into(), name.clone().into()],
+        ))
+        .await?;
+    }
+
+    if let Some(nutrients) = payload.nutrients {
+        for (index, nutrient) in nutrients.into_iter().enumerate() {
+            let nutrient_id = nutrient.id.trim().to_owned();
+
+            if nutrient_id.is_empty() {
+                return Err(UpdateIngredientError::Invalid(
+                    "nutrient id must not be empty".into(),
+                ));
+            }
+
+            let Some(definition) = nutrients::Entity::find_by_id(nutrient_id.clone())
+                .one(&txn)
+                .await?
+            else {
+                return Err(UpdateIngredientError::Invalid(format!(
+                    "unknown nutrient id \"{nutrient_id}\""
+                )));
+            };
+
+            txn.execute_raw(Statement::from_sql_and_values(
+                Sqlite,
+                sql::DELETE_INGREDIENT_NUTRIENT,
+                [id.into(), nutrient_id.clone().into()],
+            ))
+            .await?;
+
+            // A null amount only removes the nutrient; an omitted amount is a
+            // mistake rather than a removal.
+            let amount = match nutrient.amount {
+                Some(Some(amount)) => amount,
+                Some(None) => continue,
+                None => {
+                    return Err(UpdateIngredientError::Invalid(format!(
+                        "nutrient {nutrient_id}: amount is required (use null to remove it)"
+                    )));
+                }
+            };
+
+            if !amount.is_finite() || amount < 0.0 {
+                return Err(UpdateIngredientError::Invalid(format!(
+                    "nutrient {nutrient_id}: amount must be a finite, non-negative number"
+                )));
+            }
+
+            let unit = match trim_optional(nutrient.unit) {
+                Some(unit) if unit.chars().count() <= MAX_UNIT_CHARS => unit,
+                Some(_) => {
+                    return Err(UpdateIngredientError::Invalid(format!(
+                        "nutrient {nutrient_id}: unit must be at most {MAX_UNIT_CHARS} characters"
+                    )));
+                }
+                None => definition.default_unit,
+            };
+
+            txn.execute_raw(Statement::from_sql_and_values(
+                Sqlite,
+                sql::INSERT_INGREDIENT_NUTRIENT,
+                [
+                    format!("api:{id}:{nutrient_id}").into(),
+                    ((index + 1) as i64).into(),
+                    id.into(),
+                    nutrient_id.into(),
+                    Value::Double(Some(amount)),
+                    unit.into(),
+                ],
+            ))
+            .await?;
+        }
+    }
+
+    txn.commit().await?;
+
+    // Names and macros both feed search results and the neighbour lists.
+    crate::services::similarity::invalidate_cache();
+
+    let response_locale = if name_changed {
+        locale.as_str()
+    } else {
+        default_locale
+    };
+
+    find_detail_by_id(db, response_locale, id)
+        .await?
+        .ok_or_else(|| {
+            UpdateIngredientError::Db(DbErr::RecordNotFound(format!(
+                "ingredient {id} after update"
+            )))
+        })
+}
+
+async fn barcode_taken_by_other(
+    db: &DatabaseConnection,
+    barcode: &str,
+    id: i64,
+) -> Result<bool, DbErr> {
+    let stmt = Statement::from_sql_and_values(
+        Sqlite,
+        "SELECT 1 FROM ingredients WHERE barcode = ?1 AND id != ?2 LIMIT 1",
+        [barcode.to_owned().into(), id.into()],
+    );
+
+    Ok(db.query_one_raw(stmt).await?.is_some())
+}
+
 async fn barcode_exists(db: &DatabaseConnection, barcode: &str) -> Result<bool, DbErr> {
     let stmt = Statement::from_sql_and_values(
         Sqlite,
@@ -739,10 +1034,7 @@ fn trim_optional(value: Option<String>) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-fn normalise_locale(
-    requested: Option<&str>,
-    default: &str,
-) -> Result<String, CreateIngredientError> {
+fn normalise_locale(requested: Option<&str>, default: &str) -> Result<String, String> {
     let raw = requested
         .map(str::trim)
         .filter(|locale| !locale.is_empty())
@@ -752,9 +1044,7 @@ fn normalise_locale(
         && raw.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
 
     if !valid {
-        return Err(CreateIngredientError::Invalid(format!(
-            "locale \"{raw}\" is not a valid language tag"
-        )));
+        return Err(format!("locale \"{raw}\" is not a valid language tag"));
     }
 
     Ok(raw.to_ascii_lowercase())

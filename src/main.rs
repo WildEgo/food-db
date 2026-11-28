@@ -18,6 +18,7 @@ use food_db::{
         ingredients::{
             self, CreateIngredientError, CreateIngredientRequest, FindIngredientFilter,
             IngredientDetailResponse, PaginatedIngredients, SortField, SortOrder,
+            UpdateIngredientError, UpdateIngredientRequest, UpdateNutrientRequest,
         },
         remote::{self, RemoteError},
         similarity::{self, SimilarResponse, SimilarityMode},
@@ -143,6 +144,17 @@ impl From<CreateIngredientError> for AppError {
             CreateIngredientError::Invalid(msg) => AppError::BadRequest(msg),
             CreateIngredientError::BarcodeExists(msg) => AppError::Conflict(msg),
             CreateIngredientError::Db(err) => err.into(),
+        }
+    }
+}
+
+impl From<UpdateIngredientError> for AppError {
+    fn from(err: UpdateIngredientError) -> Self {
+        match err {
+            UpdateIngredientError::Invalid(msg) => AppError::BadRequest(msg),
+            UpdateIngredientError::NotFound(msg) => AppError::NotFound(msg),
+            UpdateIngredientError::BarcodeExists(msg) => AppError::Conflict(msg),
+            UpdateIngredientError::Db(err) => err.into(),
         }
     }
 }
@@ -280,6 +292,36 @@ async fn get_ingredient(
 }
 
 #[utoipa::path(
+    patch,
+    path = "/ingredients/{id}",
+    operation_id = "ingredients.update",
+    description = "Update an ingredient's name, brand, barcode, macros or nutrient amounts.",
+    tag = "Ingredients",
+    request_body = UpdateIngredientRequest,
+    params(
+        ("id" = i64, Path, description = "Ingredient id"),
+        ("Accept-Language" = Option<String>, Header, description = "Default locale for the returned name: en, pt, es, fr (default en)"),
+    ),
+    responses(
+        (status = 200, description = "The updated ingredient; omitted fields kept their value, `null` cleared brand/barcode or removed a nutrient amount", body = IngredientDetailResponse),
+        (status = 400, description = "The payload is invalid (empty name, negative macro, invalid barcode, locale or nutrient id)"),
+        (status = 404, description = "Ingredient not found"),
+        (status = 409, description = "Another ingredient already has that barcode"),
+    ),
+)]
+#[axum::debug_handler]
+async fn update_ingredient(
+    State(state): State<Arc<AppState>>,
+    locale: Locale,
+    Path(id): Path<i64>,
+    ApiJson(payload): ApiJson<UpdateIngredientRequest>,
+) -> Result<Json<IngredientDetailResponse>, AppError> {
+    Ok(Json(
+        ingredients::update(&state.db, locale.as_str(), id, payload).await?,
+    ))
+}
+
+#[utoipa::path(
     get,
     path = "/ingredients/{id}/similar",
     operation_id = "ingredients.similar",
@@ -384,12 +426,15 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
         find_ingredients,
         create_ingredient,
         get_ingredient,
+        update_ingredient,
         similar_ingredients,
         health
     ),
     components(schemas(
         SimilarityMode,
         CreateIngredientRequest,
+        UpdateIngredientRequest,
+        UpdateNutrientRequest,
         SortField,
         SortOrder
     )),
@@ -435,7 +480,10 @@ async fn main() -> Result<()> {
             "/ingredients",
             get(find_ingredients).post(create_ingredient),
         )
-        .route("/ingredients/{id}", get(get_ingredient))
+        .route(
+            "/ingredients/{id}",
+            get(get_ingredient).patch(update_ingredient),
+        )
         .route("/ingredients/{id}/similar", get(similar_ingredients))
         .layer(axum::middleware::from_fn(locale_middleware))
         .layer(

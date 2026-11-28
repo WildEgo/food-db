@@ -11,7 +11,7 @@ use std::hash::{Hash, Hasher};
 use axum::{
     body::{Body, to_bytes},
     extract::Request,
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderValue, Method, StatusCode, header},
     middleware::Next,
     response::Response,
 };
@@ -25,9 +25,12 @@ const MAX_AGE_SECS: u32 = 60;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 pub async fn cache_headers(req: Request, next: Next) -> Response {
-    // Only the ingredient endpoints are cacheable; docs and schema are cheap
-    // and their URLs are not content-addressed.
-    if !req.uri().path().starts_with("/ingredients") {
+    // Only successful reads of the ingredient endpoints are cacheable; docs
+    // and schema are cheap and their URLs are not content-addressed, and a
+    // mutation response must never be stored.
+    if !matches!(*req.method(), Method::GET | Method::HEAD)
+        || !req.uri().path().starts_with("/ingredients")
+    {
         return next.run(req).await;
     }
 
