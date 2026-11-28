@@ -1,0 +1,49 @@
+# Deployment: `docker compose up -d --build`
+#
+# The API listens on 8082 (override with PORT) and keeps the SQLite catalogue in
+# the `food-db-data` volume, so imported ingredients survive restarts and
+# redeploys. The schema is created automatically on first start.
+#
+# Optional: set USDA_API_KEY in a `.env` file next to this file (or in the
+# environment) to enable USDA FoodData Central results. Without it searches are
+# served by Open Food Facts only.
+#
+# Refreshing the catalogue from the upstream Postgres database (the image
+# bundles the migration tool as `food-db-migrate`; it writes to the data volume):
+#   docker compose run --rm -e SUPABASE_DATABASE_URL=... api food-db-migrate
+#
+# Seeding an existing catalogue: stop the stack and copy a prepared SQLite file
+# into the volume, e.g.
+#   docker compose down
+#   docker run --rm -v food-db_food-db-data:/data -v "$PWD:/src" debian:bookworm-slim \
+#     cp /src/nutrition.db /data/nutrition.db
+#   docker compose up -d
+name: food-db
+
+services:
+  api:
+    build:
+      context: .
+    image: food-db:latest
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8082}:8082"
+    environment:
+      USDA_API_KEY: ${USDA_API_KEY:-}
+      RUST_LOG: ${RUST_LOG:-warn,food_db=info,tower_http=info}
+    volumes:
+      - food-db-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8082/health"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  food-db-data:

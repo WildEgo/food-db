@@ -1,0 +1,761 @@
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ConnectionTrait, DatabaseBackend::Sqlite,
+    DatabaseConnection, DbErr, EntityTrait, FromQueryResult, Statement, TransactionTrait, Value,
+};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+use crate::{
+    entities::ingredients,
+    sql,
+    utils::{clean_food_barcode, fts_query},
+};
+
+pub async fn get_by_id(
+    db: &DatabaseConnection,
+    id: i32,
+) -> Result<Option<ingredients::Model>, DbErr> {
+    ingredients::Entity::find_by_id(id).one(db).await
+}
+
+#[derive(Debug, Clone, Serialize, FromQueryResult, ToSchema)]
+pub struct FindIngredientResponse {
+    pub id: i64,
+    pub name: String,
+    pub brand: Option<String>,
+    pub barcode: Option<String>,
+    pub kcal: f64,
+    pub protein: f64,
+    pub carbs: f64,
+    pub fat: f64,
+    pub fiber: f64,
+    /// Present only for similarity results; omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub similarity_distance: Option<f64>,
+}
+
+#[derive(Debug, Serialize, FromQueryResult, ToSchema)]
+pub struct NutrientAmount {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub amount: f64,
+    pub unit: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct IngredientDetailResponse {
+    pub id: i64,
+    pub name: String,
+    pub brand: Option<String>,
+    pub barcode: Option<String>,
+    pub kcal: f64,
+    pub protein: f64,
+    pub carbs: f64,
+    pub fat: f64,
+    pub fiber: f64,
+    /// Full nutrient breakdown for this ingredient, ordered by category and name.
+    pub nutrients: Vec<NutrientAmount>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct PaginationMeta {
+    pub total: i64,
+    pub page: i64,
+    pub per_page: i64,
+    pub total_pages: i64,
+}
+
+impl PaginationMeta {
+    /// `per_page` must already be clamped to at least 1.
+    pub fn new(total: i64, page: i64, per_page: i64) -> Self {
+        let total_pages = (total + per_page - 1) / per_page;
+
+        Self {
+            total,
+            page,
+            per_page,
+            total_pages,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PaginatedIngredients {
+    pub data: Vec<FindIngredientResponse>,
+    pub pagination: PaginationMeta,
+}
+
+/// Row shape of the single-pass search query: the page columns plus the
+/// matching total, so pagination metadata needs no second query.
+#[derive(Debug, FromQueryResult)]
+struct IngredientRow {
+    id: i64,
+    name: String,
+    brand: Option<String>,
+    barcode: Option<String>,
+    kcal: f64,
+    protein: f64,
+    carbs: f64,
+    fat: f64,
+    fiber: f64,
+    similarity_distance: Option<f64>,
+    total: i64,
+}
+
+impl From<IngredientRow> for FindIngredientResponse {
+    fn from(row: IngredientRow) -> Self {
+        Self {
+            id: row.id,
+            name: row.name,
+            brand: row.brand,
+            barcode: row.barcode,
+            kcal: row.kcal,
+            protein: row.protein,
+            carbs: row.carbs,
+            fat: row.fat,
+            fiber: row.fiber,
+            similarity_distance: row.similarity_distance,
+        }
+    }
+}
+
+impl From<IngredientDetailResponse> for FindIngredientResponse {
+    fn from(detail: IngredientDetailResponse) -> Self {
+        Self {
+            id: detail.id,
+            name: detail.name,
+            brand: detail.brand,
+            barcode: detail.barcode,
+            kcal: detail.kcal,
+            protein: detail.protein,
+            carbs: detail.carbs,
+            fat: detail.fat,
+            fiber: detail.fiber,
+            similarity_distance: None,
+        }
+    }
+}
+
+impl PaginatedIngredients {
+    pub fn new(
+        data: Vec<FindIngredientResponse>,
+        total: i64,
+        page: i64,
+        per_page: i64,
+    ) -> Self {
+        Self {
+            data,
+            pagination: PaginationMeta::new(total, page, per_page),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FindIngredientFilter {
+    /// Free-form name search (prefix matched, accent and case insensitive) or
+    /// a GTIN/EAN barcode.
+    pub search: Option<String>,
+    /// Filter results to a specific brand (case-insensitive contains).
+    pub brand: Option<String>,
+    /// 1-based page number (defaults to 1).
+    pub page: Option<i64>,
+    /// Page size (defaults to 20, capped at 100).
+    pub limit: Option<i64>,
+
+    /// Numeric bounds for kcal per 100 g.
+    pub kcal: RangeFilter,
+    /// Numeric bounds for protein per 100 g.
+    pub protein: RangeFilter,
+    /// Numeric bounds for carbohydrates per 100 g.
+    pub carbs: RangeFilter,
+    /// Numeric bounds for fat per 100 g.
+    pub fat: RangeFilter,
+    /// Numeric bounds for fiber per 100 g.
+    pub fiber: RangeFilter,
+
+    /// Field to order results by, instead of the default ranking.
+    pub sort: Option<SortField>,
+    /// Direction of [`Self::sort`]; ascending when omitted.
+    pub order: Option<SortOrder>,
+}
+
+/// One numeric filter group, written as `protein[gte]=10` in the query string.
+/// The short `le`/`ge` spellings are still accepted as aliases.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RangeFilter {
+    pub lte: Option<f64>,
+    pub eq: Option<f64>,
+    pub gte: Option<f64>,
+}
+
+/// Fields `/ingredients` can be sorted by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SortField {
+    Kcal,
+    Protein,
+    Carbs,
+    Fat,
+    Fiber,
+}
+
+impl SortField {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "kcal" => Ok(Self::Kcal),
+            "protein" => Ok(Self::Protein),
+            "carbs" => Ok(Self::Carbs),
+            "fat" => Ok(Self::Fat),
+            "fiber" => Ok(Self::Fiber),
+            other => Err(format!(
+                "sort: unsupported field \"{other}\", expected kcal, protein, carbs, fat or fiber"
+            )),
+        }
+    }
+
+    /// Column expression used inside the page queries, safe to splice into SQL
+    /// because it only ever comes from this fixed set.
+    fn expression(self) -> &'static str {
+        match self {
+            Self::Kcal => "COALESCE(i.kcal, 0.0)",
+            Self::Protein => "COALESCE(i.protein, 0.0)",
+            Self::Carbs => "COALESCE(i.carbs, 0.0)",
+            Self::Fat => "COALESCE(i.fat, 0.0)",
+            Self::Fiber => "COALESCE(i.fiber, 0.0)",
+        }
+    }
+}
+
+/// Direction for a [`SortField`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SortOrder {
+    #[default]
+    Asc,
+    Desc,
+}
+
+impl SortOrder {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "asc" => Ok(Self::Asc),
+            "desc" => Ok(Self::Desc),
+            other => Err(format!(
+                "order: unsupported direction \"{other}\", expected asc or desc"
+            )),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Asc => "ASC",
+            Self::Desc => "DESC",
+        }
+    }
+}
+
+/// One bound per numeric filter, in the order the `.sql` files bind them.
+const NUTRIENT_FILTERS: usize = 15;
+
+impl FindIngredientFilter {
+    /// Parses `/ingredients` query parameters. Numeric bounds use bracket
+    /// notation, e.g. `?protein[gte]=10&kcal[lte]=200`; unknown plain
+    /// parameters are ignored, but a malformed filter is an error.
+    pub fn parse(query: &str) -> Result<Self, String> {
+        let mut filter = Self::default();
+
+        for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+            let key = key.as_ref();
+
+            match key {
+                "search" => filter.search = Some(value.into_owned()),
+                "brand" => filter.brand = Some(value.into_owned()),
+                "page" => filter.page = Some(parse_integer("page", &value)?),
+                "limit" => filter.limit = Some(parse_integer("limit", &value)?),
+                "sort" => filter.sort = Some(SortField::parse(&value)?),
+                "order" => filter.order = Some(SortOrder::parse(&value)?),
+                _ => filter.apply_numeric_filter(key, &value)?,
+            }
+        }
+
+        Ok(filter)
+    }
+
+    /// `protein[gte]=10` -> `filter.protein.gte = 10.0`.
+    fn apply_numeric_filter(&mut self, key: &str, value: &str) -> Result<(), String> {
+        let Some((field, rest)) = key.split_once('[') else {
+            return Ok(());
+        };
+
+        let op = rest
+            .strip_suffix(']')
+            .ok_or_else(|| format!("malformed filter \"{key}\""))?;
+
+        let range = match field {
+            "kcal" => &mut self.kcal,
+            "protein" => &mut self.protein,
+            "carbs" => &mut self.carbs,
+            "fat" => &mut self.fat,
+            "fiber" => &mut self.fiber,
+            _ => return Err(format!("unknown filter field \"{field}\"")),
+        };
+
+        let number: f64 = value
+            .parse()
+            .map_err(|_| format!("{key}: invalid float literal"))?;
+
+        match op {
+            "lte" | "le" => range.lte = Some(number),
+            "eq" => range.eq = Some(number),
+            "gte" | "ge" => range.gte = Some(number),
+            _ => return Err(format!("unknown filter operator \"{op}\" in \"{key}\"")),
+        }
+
+        Ok(())
+    }
+
+    /// `ORDER BY` body for a page query. `default` is the ranking used when the
+    /// caller asked for no sort, so a text search stays relevance-ordered.
+    fn order_clause(&self, default: &str) -> String {
+        match (self.sort, self.order.unwrap_or_default()) {
+            (Some(field), order) => {
+                format!("{} {}, i.id ASC", field.expression(), order.as_str())
+            }
+            // Without a sort field the default ranking stands, except that an
+            // explicit descending order reverses the id tie-break.
+            (None, SortOrder::Asc) => default.to_owned(),
+            (None, SortOrder::Desc) => "i.id DESC".to_owned(),
+        }
+    }
+
+    /// Bind values for the numeric filter block: kcal, protein, carbs, fat,
+    /// fiber, each `lte`, `eq`, `gte`.
+    fn nutrient_values(&self) -> Vec<Value> {
+        let values: Vec<Value> = [
+            self.kcal.lte,
+            self.kcal.eq,
+            self.kcal.gte,
+            self.protein.lte,
+            self.protein.eq,
+            self.protein.gte,
+            self.carbs.lte,
+            self.carbs.eq,
+            self.carbs.gte,
+            self.fat.lte,
+            self.fat.eq,
+            self.fat.gte,
+            self.fiber.lte,
+            self.fiber.eq,
+            self.fiber.gte,
+        ]
+        .into_iter()
+        .map(Value::Double)
+        .collect();
+
+        debug_assert_eq!(values.len(), NUTRIENT_FILTERS);
+
+        values
+    }
+
+    /// Rejects bounds that cannot describe a nutrient amount, so a typo returns
+    /// `400` instead of an inexplicably empty page.
+    pub fn validate_nutrients(&self) -> Result<(), String> {
+        let bounds = [
+            ("kcal[lte]", self.kcal.lte),
+            ("kcal[eq]", self.kcal.eq),
+            ("kcal[gte]", self.kcal.gte),
+            ("protein[lte]", self.protein.lte),
+            ("protein[eq]", self.protein.eq),
+            ("protein[gte]", self.protein.gte),
+            ("carbs[lte]", self.carbs.lte),
+            ("carbs[eq]", self.carbs.eq),
+            ("carbs[gte]", self.carbs.gte),
+            ("fat[lte]", self.fat.lte),
+            ("fat[eq]", self.fat.eq),
+            ("fat[gte]", self.fat.gte),
+            ("fiber[lte]", self.fiber.lte),
+            ("fiber[eq]", self.fiber.eq),
+            ("fiber[gte]", self.fiber.gte),
+        ];
+
+        for (name, value) in bounds {
+            if value.is_some_and(|value| !value.is_finite() || value < 0.0) {
+                return Err(format!("{name} must be a finite, non-negative number"));
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Fetch a single ingredient by id, with the name preferred by `locale`.
+pub async fn find_by_id(
+    db: &DatabaseConnection,
+    locale: &str,
+    id: i64,
+) -> Result<Option<FindIngredientResponse>, DbErr> {
+    let stmt = Statement::from_sql_and_values(Sqlite, sql::INGREDIENT_BY_ID, [locale.into(), id.into()]);
+    FindIngredientResponse::find_by_statement(stmt).one(db).await
+}
+
+/// Fetch a single ingredient together with its full nutrient breakdown.
+pub async fn find_detail_by_id(
+    db: &DatabaseConnection,
+    locale: &str,
+    id: i64,
+) -> Result<Option<IngredientDetailResponse>, DbErr> {
+    let Some(base) = find_by_id(db, locale, id).await? else {
+        return Ok(None);
+    };
+
+    let stmt = Statement::from_sql_and_values(Sqlite, sql::INGREDIENT_NUTRIENTS, [id.into()]);
+    let nutrients = NutrientAmount::find_by_statement(stmt).all(db).await?;
+
+    Ok(Some(IngredientDetailResponse {
+        id: base.id,
+        name: base.name,
+        brand: base.brand,
+        barcode: base.barcode,
+        kcal: base.kcal,
+        protein: base.protein,
+        carbs: base.carbs,
+        fat: base.fat,
+        fiber: base.fiber,
+        nutrients,
+    }))
+}
+
+/// Runs a `SELECT COUNT(*) AS total` query.
+async fn count_rows(
+    db: &DatabaseConnection,
+    sql: &str,
+    values: Vec<Value>,
+) -> Result<i64, DbErr> {
+    let stmt = Statement::from_sql_and_values(Sqlite, sql, values);
+    let row = db.query_one_raw(stmt).await?;
+
+    Ok(row
+        .as_ref()
+        .map(|r| r.try_get("", "total").unwrap_or(0))
+        .unwrap_or(0))
+}
+
+/// Bind parameter for an optional brand filter; `NULL` disables the filter,
+/// so one embedded query serves both the filtered and unfiltered case.
+fn brand_param(brand: &Option<String>) -> Value {
+    Value::String(brand.as_ref().map(|brand| format!("%{}%", brand)))
+}
+
+pub async fn find(
+    db: &DatabaseConnection,
+    locale: &str,
+    filters: FindIngredientFilter,
+) -> Result<PaginatedIngredients, DbErr> {
+    let search = filters
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|search| !search.is_empty())
+        .map(str::to_string);
+    let brand_filter = filters
+        .brand
+        .as_deref()
+        .map(str::trim)
+        .filter(|brand| !brand.is_empty())
+        .map(str::to_string);
+
+    let page = filters.page.unwrap_or(1).max(1);
+    let per_page = filters.limit.unwrap_or(20).clamp(1, 100);
+    let offset = (page - 1) * per_page;
+    let brand = brand_param(&brand_filter);
+    let nutrient_values = filters.nutrient_values();
+
+    // Barcodes keep their exact-match lookup.
+    if let Some(barcode) = search
+        .as_deref()
+        .and_then(|s| clean_food_barcode(s, true))
+    {
+        let mut count_values: Vec<Value> = vec![barcode.clone().into(), brand.clone()];
+        count_values.extend(nutrient_values.iter().cloned());
+        let total = count_rows(db, sql::INGREDIENTS_BARCODE_COUNT, count_values).await?;
+
+        let mut values: Vec<Value> = vec![
+            locale.into(),
+            barcode.into(),
+            brand,
+            per_page.into(),
+            offset.into(),
+        ];
+        values.extend(nutrient_values.iter().cloned());
+        let stmt = Statement::from_sql_and_values(
+            Sqlite,
+            sql::INGREDIENTS_BARCODE.replace("/*ORDER_BY*/", &filters.order_clause("i.id ASC")),
+            values,
+        );
+        let rows = FindIngredientResponse::find_by_statement(stmt).all(db).await?;
+
+        return Ok(PaginatedIngredients::new(rows, total, page, per_page));
+    }
+
+    // Name and brand hits come from FTS indexes, and each page query reports
+    // its own total, so a search or listing is a single ranked pass.
+    let (total, rows) = match search.as_deref().and_then(fts_query) {
+        Some(expression) => {
+            let mut values: Vec<Value> = vec![
+                expression.clone().into(),
+                locale.into(),
+                brand.clone(),
+                per_page.into(),
+                offset.into(),
+            ];
+            values.extend(nutrient_values.iter().cloned());
+            let stmt = Statement::from_sql_and_values(
+                Sqlite,
+                sql::INGREDIENTS_SEARCH.replace(
+                    "/*ORDER_BY*/",
+                    &filters.order_clause("m.score ASC, i.id ASC"),
+                ),
+                values,
+            );
+            let rows = IngredientRow::find_by_statement(stmt).all(db).await?;
+
+            // A page past the end returns no rows and therefore no total.
+            let total = match rows.first() {
+                Some(row) => row.total,
+                None if page > 1 => {
+                    let mut count_values: Vec<Value> = vec![expression.into(), brand];
+                    count_values.extend(nutrient_values.iter().cloned());
+
+                    count_rows(db, sql::INGREDIENTS_SEARCH_COUNT, count_values).await?
+                }
+                None => 0,
+            };
+
+            (total, rows.into_iter().map(Into::into).collect())
+        }
+        None => {
+            // A plain count is much cheaper than ranking every row just to learn
+            // the total, so the listing keeps its own count query.
+            let mut count_values: Vec<Value> = vec![brand.clone()];
+            count_values.extend(nutrient_values.iter().cloned());
+            let total = count_rows(db, sql::INGREDIENTS_LIST_COUNT, count_values).await?;
+
+            let mut values: Vec<Value> = vec![locale.into(), brand, per_page.into(), offset.into()];
+            values.extend(nutrient_values.iter().cloned());
+            let stmt = Statement::from_sql_and_values(
+                Sqlite,
+                sql::INGREDIENTS_LIST
+                    .replace("/*ORDER_BY*/", &filters.order_clause("i.id ASC")),
+                values,
+            );
+            let rows = FindIngredientResponse::find_by_statement(stmt).all(db).await?;
+
+            (total, rows)
+        }
+    };
+
+    Ok(PaginatedIngredients::new(rows, total, page, per_page))
+}
+
+/// Source tag for ingredients created through the API instead of a provider.
+const CUSTOM_SOURCE: &str = "custom";
+
+const MAX_NAME_CHARS: usize = 200;
+const MAX_BRAND_CHARS: usize = 200;
+const MAX_LOCALE_CHARS: usize = 16;
+
+/// Payload for `POST /ingredients`. Every nutrient value is per 100 g and
+/// optional; omitted (or `null`) values are stored as `0`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct CreateIngredientRequest {
+    /// Localized ingredient name, e.g. "Oat cookies".
+    pub name: String,
+    /// Brand or producer.
+    pub brand: Option<String>,
+    /// GTIN-8/12/13/14 barcode; the check digit is validated and 12-digit
+    /// codes are stored in their 13-digit form.
+    pub barcode: Option<String>,
+    /// Locale of `name`, defaults to the request's `Accept-Language`.
+    pub locale: Option<String>,
+    /// Energy per 100 g, in kcal.
+    pub kcal: Option<f64>,
+    /// Protein per 100 g, in grams.
+    pub protein: Option<f64>,
+    /// Carbohydrates per 100 g, in grams.
+    pub carbs: Option<f64>,
+    /// Fat per 100 g, in grams.
+    pub fat: Option<f64>,
+    /// Fiber per 100 g, in grams.
+    pub fiber: Option<f64>,
+}
+
+#[derive(Debug)]
+pub enum CreateIngredientError {
+    Invalid(String),
+    BarcodeExists(String),
+    Db(DbErr),
+}
+
+impl From<DbErr> for CreateIngredientError {
+    fn from(err: DbErr) -> Self {
+        CreateIngredientError::Db(err)
+    }
+}
+
+/// Creates a user-defined ingredient under an ad-hoc name, with no provider
+/// record behind it. Returns the stored ingredient in the same shape as
+/// `GET /ingredients/{id}`.
+pub async fn create(
+    db: &DatabaseConnection,
+    default_locale: &str,
+    payload: CreateIngredientRequest,
+) -> Result<IngredientDetailResponse, CreateIngredientError> {
+    let name = payload.name.trim();
+
+    if name.is_empty() {
+        return Err(CreateIngredientError::Invalid(
+            "name must not be empty".into(),
+        ));
+    }
+
+    if name.chars().count() > MAX_NAME_CHARS {
+        return Err(CreateIngredientError::Invalid(format!(
+            "name must be at most {MAX_NAME_CHARS} characters"
+        )));
+    }
+
+    let brand = trim_optional(payload.brand);
+    if brand
+        .as_ref()
+        .is_some_and(|brand| brand.chars().count() > MAX_BRAND_CHARS)
+    {
+        return Err(CreateIngredientError::Invalid(format!(
+            "brand must be at most {MAX_BRAND_CHARS} characters"
+        )));
+    }
+
+    for (field, value) in [
+        ("kcal", payload.kcal),
+        ("protein", payload.protein),
+        ("carbs", payload.carbs),
+        ("fat", payload.fat),
+        ("fiber", payload.fiber),
+    ] {
+        if value.is_some_and(|value| !value.is_finite() || value < 0.0) {
+            return Err(CreateIngredientError::Invalid(format!(
+                "{field} must be a finite, non-negative number"
+            )));
+        }
+    }
+
+    let locale = normalise_locale(payload.locale.as_deref(), default_locale)?;
+
+    let barcode = match trim_optional(payload.barcode) {
+        Some(raw) => Some(clean_food_barcode(&raw, true).ok_or_else(|| {
+            CreateIngredientError::Invalid(format!(
+                "barcode \"{raw}\" is not a valid GTIN-8/12/13/14"
+            ))
+        })?),
+        None => None,
+    };
+
+    if let Some(barcode) = &barcode {
+        if barcode_exists(db, barcode).await? {
+            return Err(CreateIngredientError::BarcodeExists(format!(
+                "an ingredient with barcode {barcode} already exists"
+            )));
+        }
+    }
+
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let txn = db.begin().await?;
+
+    let ingredient = ingredients::ActiveModel {
+        source: Set(Some(CUSTOM_SOURCE.to_owned())),
+        source_id: Set(None),
+        barcode: Set(barcode),
+        brand: Set(brand),
+        // Macros are always stored, so an unknown amount reads back as 0
+        // instead of `NULL`.
+        kcal: Set(Some(payload.kcal.unwrap_or(0.0))),
+        protein: Set(Some(payload.protein.unwrap_or(0.0))),
+        carbs: Set(Some(payload.carbs.unwrap_or(0.0))),
+        fat: Set(Some(payload.fat.unwrap_or(0.0))),
+        fiber: Set(Some(payload.fiber.unwrap_or(0.0))),
+        last_sync_at: Set(None),
+        created_at: Set(now.clone()),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(&txn)
+    .await?;
+
+    txn.execute_raw(Statement::from_sql_and_values(
+        Sqlite,
+        sql::INSERT_INGREDIENT_LOCALE,
+        [
+            ingredient.id.into(),
+            locale.clone().into(),
+            name.to_owned().into(),
+        ],
+    ))
+    .await?;
+
+    txn.commit().await?;
+
+    // A new ingredient changes the neighbour lists of every other ingredient.
+    crate::services::similarity::invalidate_cache();
+
+    find_detail_by_id(db, &locale, ingredient.id)
+        .await?
+        .ok_or_else(|| {
+            CreateIngredientError::Db(DbErr::RecordNotFound(format!(
+                "ingredient {} after insert",
+                ingredient.id
+            )))
+        })
+}
+
+async fn barcode_exists(db: &DatabaseConnection, barcode: &str) -> Result<bool, DbErr> {
+    let stmt = Statement::from_sql_and_values(
+        Sqlite,
+        "SELECT 1 FROM ingredients WHERE barcode = ?1 LIMIT 1",
+        [barcode.to_owned().into()],
+    );
+
+    Ok(db.query_one_raw(stmt).await?.is_some())
+}
+
+fn parse_integer(name: &str, value: &str) -> Result<i64, String> {
+    value
+        .parse()
+        .map_err(|_| format!("{name}: invalid integer \"{value}\""))
+}
+
+fn trim_optional(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn normalise_locale(
+    requested: Option<&str>,
+    default: &str,
+) -> Result<String, CreateIngredientError> {
+    let raw = requested
+        .map(str::trim)
+        .filter(|locale| !locale.is_empty())
+        .unwrap_or(default);
+
+    let valid = raw.chars().count() <= MAX_LOCALE_CHARS
+        && raw.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+
+    if !valid {
+        return Err(CreateIngredientError::Invalid(format!(
+            "locale \"{raw}\" is not a valid language tag"
+        )));
+    }
+
+    Ok(raw.to_ascii_lowercase())
+}

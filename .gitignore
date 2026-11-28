@@ -1,0 +1,7 @@
+/target
+nutrition.db
+.env
+
+# SQLite WAL files
+nutrition.db-wal
+nutrition.db-shm

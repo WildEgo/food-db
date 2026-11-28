@@ -1,0 +1,12 @@
+#!/bin/sh
+# Runs the bundled Postgres -> SQLite migration (see migration-tool/).
+#
+# Available in the runtime image as `food-db-migrate`, so it can be run next to
+# a deployed instance, e.g.
+#   docker compose run --rm -e SUPABASE_DATABASE_URL=... api food-db-migrate
+#   fly ssh console -C food-db-migrate
+set -eu
+
+: "${SUPABASE_DATABASE_URL:?SUPABASE_DATABASE_URL must be set to the source Postgres database}"
+
+exec /opt/migrate/bin/python /app/migration-tool/migrate.py "$@"

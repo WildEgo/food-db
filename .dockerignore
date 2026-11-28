@@ -1,0 +1,15 @@
+.git
+.gitignore
+.freebuff
+target
+**/*.db
+**/*.db-wal
+**/*.db-shm
+.env
+.env.*
+!.env.example
+# The migration tool is copied into the image, so keep its local `.env` (the
+# source database credentials) out of the build context too.
+**/.env
+**/.env.*
+scripts

@@ -1,0 +1,32 @@
+[package]
+name = "food-db"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+axum = { version = "0.8.9", features = ["http2", "macros"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+scalar_api_reference = { version = "0.2", features = ["axum"] }
+
+sea-orm = { version = "2", features = [
+    "sqlx-sqlite",
+    "runtime-tokio-rustls",
+    "macros",
+] }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+form_urlencoded = "1"
+
+chrono = { version = "0.4", features = ["serde"] }
+
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tower-http = { version = "0.6", features = ["trace", "compression-gzip"] }
+utoipa = "5"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "charset", "http2", "query"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
