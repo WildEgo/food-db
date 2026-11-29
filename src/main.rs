@@ -322,6 +322,32 @@ async fn update_ingredient(
 }
 
 #[utoipa::path(
+    delete,
+    path = "/ingredients/{id}",
+    operation_id = "ingredients.delete",
+    description = "Delete an ingredient, its localized names and its nutrient amounts.",
+    tag = "Ingredients",
+    params(
+        ("id" = i64, Path, description = "Ingredient id"),
+    ),
+    responses(
+        (status = 204, description = "The ingredient was deleted"),
+        (status = 404, description = "Ingredient not found"),
+    ),
+)]
+#[axum::debug_handler]
+async fn delete_ingredient(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, AppError> {
+    if ingredients::delete(&state.db, id).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(AppError::NotFound(format!("Ingredient {id} not found")))
+    }
+}
+
+#[utoipa::path(
     get,
     path = "/ingredients/{id}/similar",
     operation_id = "ingredients.similar",
@@ -427,6 +453,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
         create_ingredient,
         get_ingredient,
         update_ingredient,
+        delete_ingredient,
         similar_ingredients,
         health
     ),
@@ -482,7 +509,9 @@ async fn main() -> Result<()> {
         )
         .route(
             "/ingredients/{id}",
-            get(get_ingredient).patch(update_ingredient),
+            get(get_ingredient)
+                .patch(update_ingredient)
+                .delete(delete_ingredient),
         )
         .route("/ingredients/{id}/similar", get(similar_ingredients))
         .layer(axum::middleware::from_fn(locale_middleware))

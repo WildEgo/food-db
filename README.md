@@ -1,0 +1,315 @@
+# Food DB
+
+A high-performance nutrition and ingredient service built on **Axum**, **SeaORM**, and **SQLite FTS5**. It serves a localized ingredient catalogue with macro filtering, barcode lookup, nutritional similarity search, and on-demand imports from Open Food Facts and USDA FoodData Central.
+
+## Features
+
+- **Localized Ingredients**: Names are stored per locale (`en`, `pt`, `es`, `fr`) and resolved from the `Accept-Language` header, complete with `Vary: Accept-Language`.
+- **Fast Full-Text Search**: SQLite FTS5 indexes over localized names and brands. Search is accent- and case-insensitive (`acucar` matches `Açúcar`), matches every term as a token prefix (`yog lig` matches `Yogurt Light`), and ranks results with bm25.
+- **Macro Filters & Sorting**: Bracket-style numeric bounds (`?protein[gte]=10&kcal[lte]=200`), brand filters, pagination, and sorting by `kcal`, `protein`, `carbs`, `fat` or `fiber`.
+- **Barcode Lookup**: Exact GTIN-8/12/13/14 matching with check-digit validation; 12-digit codes are normalized to 13 digits.
+- **External Fallback**: A local miss is answered inline by querying Open Food Facts (and USDA when configured), importing the hits, and returning ordinary ingredients with local ids. When local matches exist, the provider refresh runs in the background so the response is never delayed.
+- **Nutritional Similarity**: Neighbours ranked by macro ratio (share of calories from each macro) or absolute totals, with a short-lived in-process cache.
+- **Custom Ingredients**: Create and partially update ingredients, including per-nutrient amounts, without touching a provider.
+- **HTTP Caching**: Strong `ETag` generation, `Cache-Control: public, max-age=60`, and conditional request handling (`304 Not Modified`) on the ingredient endpoints.
+- **OpenAPI & Scalar Documentation**: Interactive documentation UI served at `/docs` with the raw schema at `/openapi.json`.
+
+---
+
+## API Endpoints
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/health` | Liveness and database readiness check |
+| `GET` | `/ingredients` | Search, filter, sort and paginate ingredients (fetches unknown barcodes/searches from the providers) |
+| `POST` | `/ingredients` | Create a custom ingredient |
+| `GET` | `/ingredients/{id}` | Get an ingredient with its full nutrient breakdown |
+| `PATCH` | `/ingredients/{id}` | Partially update an ingredient, its name or its nutrient amounts |
+| `DELETE` | `/ingredients/{id}` | Delete an ingredient with its localized names and nutrient amounts |
+| `GET` | `/ingredients/{id}/similar` | Find nutritionally similar ingredients |
+| `GET` | `/docs` | Interactive Scalar API Reference |
+| `GET` | `/openapi.json` | Generated OpenAPI 3.1 specification |
+| `GET` | `/` | Permanent redirect to `/docs` |
+
+---
+
+## Ingredient Response Format
+
+Calling `GET /ingredients/1141` returns:
+
+```json
+{
+  "id": 1141,
+  "name": "Yogurt Light",
+  "brand": "Milka",
+  "barcode": "7622202323102",
+  "kcal": 57.0,
+  "protein": 4.1,
+  "carbs": 6.2,
+  "fat": 1.2,
+  "fiber": 0.0,
+  "nutrients": [
+    {
+      "id": "307",
+      "name": "Sodium",
+      "category": "Minerals",
+      "amount": 0.06,
+      "unit": "g"
+    }
+  ]
+}
+```
+
+List and search results use a slimmer shape without `nutrients`, wrapped in pagination metadata:
+
+```json
+{
+  "data": [
+    {
+      "id": 1141,
+      "name": "Yogurt Light",
+      "brand": "Milka",
+      "barcode": "7622202323102",
+      "kcal": 57.0,
+      "protein": 4.1,
+      "carbs": 6.2,
+      "fat": 1.2,
+      "fiber": 0.0
+    }
+  ],
+  "pagination": {
+    "total": 1,
+    "page": 1,
+    "per_page": 20,
+    "total_pages": 1
+  }
+}
+```
+
+`similarity_distance` is added to each item only on `/ingredients/{id}/similar`.
+
+---
+
+## Searching & Filtering
+
+Endpoint: `GET /ingredients`
+
+### Query Parameters
+
+| Parameter | Description |
+|---|---|
+| `search` | Free-form name search (prefix matched, accent and case insensitive) or a GTIN/EAN barcode |
+| `brand` | Case-insensitive brand filter (local results only) |
+| `page` / `limit` | 1-based page number and page size (default `20`, max `100`) |
+| `sort` | `kcal`, `protein`, `carbs`, `fat` or `fiber` (default: relevance, or `id` for a plain listing) |
+| `order` | `asc` (default) or `desc` |
+| `kcal[lte]` / `kcal[eq]` / `kcal[gte]` | Energy per 100 g bounds (`le`/`ge` accepted as aliases) |
+| `protein[...]`, `carbs[...]`, `fat[...]`, `fiber[...]` | Same three bounds, per nutrient |
+
+Empty searches become a plain browse; barcode-shaped queries are answered exactly and never fuzzily.
+
+```bash
+# High-protein, low-calorie search, best matches first
+curl "http://localhost:8082/ingredients?search=milk&protein[gte]=6&kcal[lte]=120"
+
+# Browse sorted by fiber, descending
+curl "http://localhost:8082/ingredients?sort=fiber&order=desc"
+
+# Barcode lookup
+curl "http://localhost:8082/ingredients?search=7622202323102"
+```
+
+---
+
+## Similar Ingredients
+
+Endpoint: `GET /ingredients/{id}/similar`
+
+Query parameters: `mode`, `page`, `limit`.
+
+- `ratio` (default): compares the share of calories supplied by protein, carbs and fat. Ignores portion size, so two foods with the same macro split score `0.0` even if their energy density differs.
+- `total`: compares absolute kcal, protein, carbs and fat per 100 g, weighting protein and fat above kcal and carbs.
+
+Lower `similarity_distance` means more similar. Results are cached in memory for 5 minutes and the whole cache is invalidated whenever records are imported or edited.
+
+```bash
+curl "http://localhost:8082/ingredients/1141/similar?mode=ratio&limit=5"
+```
+
+```json
+{
+  "reference_id": 1141,
+  "mode": "ratio",
+  "data": [
+    { "id": 1187, "name": "Skyr Natural", "brand": "Arla", "barcode": null, "kcal": 63.0, "protein": 11.0, "carbs": 4.0, "fat": 0.2, "fiber": 0.0, "similarity_distance": 0.0412 }
+  ],
+  "pagination": { "total": 217, "page": 1, "per_page": 5, "total_pages": 44 }
+}
+```
+
+---
+
+## Creating & Updating Ingredients
+
+`POST /ingredients` stores a custom record (`source = "custom"`) and returns `201` with the created ingredient in the detail shape and its id in the `Location` header:
+
+```bash
+curl -X POST http://localhost:8082/ingredients \
+  -H 'Content-Type: application/json' \
+  -H 'Accept-Language: pt' \
+  -d '{"name":"Granola caseira","brand":"Cozinha","kcal":410,"protein":9.5,"carbs":63,"fat":14,"fiber":5.2}'
+```
+
+`PATCH /ingredients/{id}` is a partial update: omitted fields keep their value, while `null` clears `brand`/`barcode` and removes a nutrient amount.
+
+```bash
+curl -X PATCH http://localhost:8082/ingredients/1141 \
+  -H 'Content-Type: application/json' \
+  -d '{"brand":null,"nutrients":[{"id":"307","amount":0.04}]}'
+```
+
+`DELETE /ingredients/{id}` removes the ingredient, its localized names and its nutrient amounts, and answers `204 No Content` (`404` when the id is unknown):
+
+```bash
+curl -X DELETE http://localhost:8082/ingredients/1141
+```
+
+Deleting an imported record is permanent locally, but a later search or barcode lookup can import it again from the provider.
+
+Errors use a single JSON envelope, `{"error": "..."}`, with `400` for invalid payloads, `404` for missing ingredients, `409` for a barcode already in use, `502` when a provider fails and `503` when the database is unavailable.
+
+---
+
+## Localization Support
+
+Clients specify their preferred locale via the `Accept-Language` HTTP header. The highest-`q` supported language wins, and `pt-PT` falls back to `pt`.
+
+```bash
+# English (default)
+curl -H "Accept-Language: en" http://localhost:8082/ingredients?search=milk
+
+# Portuguese
+curl -H "Accept-Language: pt" http://localhost:8082/ingredients?search=milk
+
+# Spanish
+curl -H "Accept-Language: es" http://localhost:8082/ingredients?search=milk
+
+# French
+curl -H "Accept-Language: fr" http://localhost:8082/ingredients?search=milk
+```
+
+Supported locales: `en`, `pt`, `es`, `fr`. The locale also selects the default language for names written by `POST`/`PATCH`; a name for a new locale is added while other translations are left alone.
+
+---
+
+## Data Sources & Importing
+
+- **Open Food Facts** answers barcode lookups and free-text searches; no key is required.
+- **USDA FoodData Central** is used as a second search pass when Open Food Facts returns nothing. It needs `USDA_API_KEY`: without it those endpoints report that they are unavailable rather than failing with a generic upstream error.
+
+Imported records are normalized into the local schema and given a local id, so search results, details and similarity all keep working offline afterwards. Provider lookups run at most once per query per 10 minutes, and a failing provider never surfaces as a broken search.
+
+The catalogue can be refreshed in bulk from the upstream Postgres database with the bundled `food-db-migrate` tool (see below).
+
+---
+
+## Running and Testing
+
+```bash
+cargo build --release
+cargo run
+```
+
+The server listens on `http://0.0.0.0:8082` and opens `sqlite://nutrition.db` in the working directory in WAL mode. Environment variables:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `USDA_API_KEY` | empty | Enables USDA FoodData Central results |
+| `RUST_LOG` | `warn,food_db=debug,tower_http=debug` | Log filter |
+
+### Run Tests
+
+```bash
+cargo test
+cargo clippy -- -D warnings
+cargo fmt --check
+```
+
+### Benchmarks
+
+`scripts/bench.sh` measures p50/p95/max latency for a running instance on the endpoints that should stay in the sub-10 ms range:
+
+```bash
+./scripts/bench.sh http://localhost:8082 40
+```
+
+---
+
+## Docker & Deployment Setup
+
+### Docker Compose
+
+Run the API with persistent volume storage:
+
+```bash
+docker compose up -d --build
+```
+
+The server will be available on `http://localhost:8082` (override with `PORT`). The SQLite catalogue lives in the `food-db-data` volume, so imported ingredients survive restarts and redeploys, and the schema is created automatically on first start. Set `USDA_API_KEY` in a `.env` file next to `docker-compose.yml` to enable USDA results.
+
+Refresh the catalogue from the upstream Postgres database (the image bundles the migration tool as `food-db-migrate`):
+
+```bash
+docker compose run --rm -e SUPABASE_DATABASE_URL=... api food-db-migrate
+```
+
+Seed an existing catalogue by copying a prepared SQLite file into the volume:
+
+```bash
+docker compose down
+docker run --rm -v food-db_food-db-data:/data -v "$PWD:/src" debian:bookworm-slim \
+  cp /src/nutrition.db /data/nutrition.db
+docker compose up -d
+```
+
+### Off-site Backups with Litestream
+
+The `docker-compose.yml` includes an optional `litestream` backup profile configured for Tigris, Filebase, and Supabase Storage. Litestream allows one replica per database, so every configured destination runs as its own process in the container:
+
+```bash
+# Start with live replication
+docker compose --profile backup up -d
+docker compose logs -f litestream
+
+# Restore from a backup target (the API must be stopped, or it keeps writing;
+# note --no-deps, otherwise `run` starts the API again through depends_on)
+docker compose stop api
+docker compose --profile backup run --rm --no-deps litestream restore filebase
+docker compose start api
+```
+
+Credentials and an example `.env` layout are in [`.env.example`](.env.example).
+
+### GitHub Actions Workflows
+
+- [`.github/workflows/docker.yml`](.github/workflows/docker.yml): Multi-platform build matrix (`linux/amd64`, `linux/arm64` native, `linux/arm/v7` cross-compiled) pushing directly to GitHub Container Registry (`ghcr.io`) with per-architecture registry caching and digest manifest merging.
+
+---
+
+## Project Layout
+
+```
+src/
+  main.rs              Router, handlers, OpenAPI document
+  database.rs          SQLite connection tuning (WAL, mmap, ANALYZE)
+  middlewares/         Locale resolution and ETag/cache headers
+  services/
+    ingredients.rs     Search, detail, create and update
+    remote.rs          Open Food Facts / USDA fallback and import
+    similarity.rs      Neighbour ranking and its cache
+  sql/                 Query text as standalone .sql files, embedded at compile time
+  entities/            SeaORM models
+migration-tool/        Postgres -> SQLite migration and schema.sql
+docker/                Entrypoints for the API and Litestream
+scripts/bench.sh       Latency benchmark
+```

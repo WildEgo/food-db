@@ -998,6 +998,22 @@ pub async fn update(
         })
 }
 
+/// Deletes an ingredient together with its localized names and nutrient
+/// amounts, which the schema cascades. Returns `false` when no ingredient with
+/// that id exists.
+pub async fn delete(db: &DatabaseConnection, id: i64) -> Result<bool, DbErr> {
+    let result = ingredients::Entity::delete_by_id(id).exec(db).await?;
+
+    if result.rows_affected == 0 {
+        return Ok(false);
+    }
+
+    // A removed ingredient changes the neighbour lists of every other one.
+    crate::services::similarity::invalidate_cache();
+
+    Ok(true)
+}
+
 async fn barcode_taken_by_other(
     db: &DatabaseConnection,
     barcode: &str,
