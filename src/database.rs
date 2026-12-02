@@ -39,9 +39,89 @@ pub async fn connect() -> Result<DatabaseConnection, DbErr> {
 
     let db = Database::connect(options).await?;
 
+    ensure_canonical_nutrients(&db).await?;
+    ensure_serving_size(&db).await?;
     analyze_if_needed(&db).await?;
 
     Ok(db)
+}
+
+/// Makes sure the nutrient catalogue contains the entries the import pipeline
+/// derives (currently the Omega aggregates). The upstream migration rebuilds
+/// `nutrients` from provider data, which does not include them; `INSERT OR
+/// IGNORE` keeps this idempotent and never rewrites an upstream definition.
+async fn ensure_canonical_nutrients(db: &DatabaseConnection) -> Result<(), DbErr> {
+    // A database without the schema is initialized by the container entrypoint;
+    // leaving it untouched here keeps the existing first-request failure mode.
+    let has_table = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nutrients'".to_owned(),
+        ))
+        .await?
+        .is_some();
+
+    if !has_table {
+        return Ok(());
+    }
+
+    for (id, name, category, unit) in crate::services::nutrition::CANONICAL_NUTRIENTS {
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "INSERT OR IGNORE INTO nutrients (id, name, category, default_unit) \
+             VALUES (?1, ?2, ?3, ?4)",
+            [
+                (*id).into(),
+                (*name).into(),
+                (*category).into(),
+                (*unit).into(),
+            ],
+        ))
+        .await?;
+    }
+
+    Ok(())
+}
+
+/// Adds the `serving_size` column to a catalogue created before it existed.
+/// New databases get it from `schema.sql`; the `ALTER TABLE` keeps an existing
+/// database usable without a re-import.
+async fn ensure_serving_size(db: &DatabaseConnection) -> Result<(), DbErr> {
+    // A database without the schema is initialized by the container entrypoint;
+    // leaving it untouched here keeps the existing first-request failure mode.
+    let has_table = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ingredients'".to_owned(),
+        ))
+        .await?
+        .is_some();
+
+    if !has_table {
+        return Ok(());
+    }
+
+    let has_column = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT 1 FROM pragma_table_info('ingredients') WHERE name = 'serving_size'".to_owned(),
+        ))
+        .await?
+        .is_some();
+
+    if has_column {
+        return Ok(());
+    }
+
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        "ALTER TABLE ingredients ADD COLUMN serving_size REAL".to_owned(),
+    ))
+    .await?;
+
+    info!("added ingredients.serving_size column");
+
+    Ok(())
 }
 
 /// The query planner works without statistics, but picks its indexes poorly.

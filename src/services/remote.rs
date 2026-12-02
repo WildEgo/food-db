@@ -7,7 +7,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -19,12 +19,19 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use thiserror::Error;
-use tokio::sync::OnceCell;
+use tokio::{
+    sync::{OnceCell, Semaphore},
+    task::JoinSet,
+};
 use tracing::{debug, warn};
 
 use crate::{
-    services::ingredients::{
-        self, FindIngredientFilter, IngredientDetailResponse, PaginatedIngredients,
+    services::{
+        ingredients::{self, FindIngredientFilter, IngredientDetailResponse, PaginatedIngredients},
+        nutrition::{
+            self, Macros, NutrientDefinition, NutrientDefinitions, NutrientValue, convert_amount,
+            round, serving_grams_from_label, standardize,
+        },
     },
     sql,
 };
@@ -38,22 +45,46 @@ const USDA_FOOD_URL: &str = "https://api.nal.usda.gov/fdc/v1/food/{id}";
 /// they are unavailable instead of failing with a generic upstream error.
 const USDA_API_KEY_ENV: &str = "USDA_API_KEY";
 
-/// Off nutrient keys whose values Open Food Facts reports in grams per 100 g,
-/// mapped to the nutrient ids used by this database.
+/// Product lookups used to resolve one page of Open Food Facts search hits.
+/// Bounded so a page of hits stays a short, polite burst.
+const OFF_RESOLVE_CONCURRENCY: usize = 8;
+
+/// Open Food Facts nutrient keys whose values are reported in grams per
+/// 100 g, mapped to the nutrient ids used by this database. Keys without a
+/// canonical id here are ignored, which keeps both providers on one vocabulary.
 const OFF_NUTRIENTS: &[(&str, &str)] = &[
     ("saturated-fat_100g", "606"),
     ("trans-fat_100g", "605"),
+    ("monounsaturated-fat_100g", "645"),
+    ("polyunsaturated-fat_100g", "646"),
+    ("omega-3-fat_100g", nutrition::OMEGA_3),
+    ("omega-6-fat_100g", nutrition::OMEGA_6),
+    ("omega-9-fat_100g", nutrition::OMEGA_9),
     ("cholesterol_100g", "601"),
     ("sodium_100g", "307"),
+    ("salt_100g", "10307"),
     ("sugars_100g", "269"),
     ("added-sugars_100g", "539"),
-    ("salt_100g", "10307"),
+    ("starch_100g", "209"),
+    ("water_100g", "255"),
     ("calcium_100g", "301"),
     ("iron_100g", "303"),
+    ("magnesium_100g", "304"),
     ("potassium_100g", "306"),
+    ("zinc_100g", "309"),
+    ("copper_100g", "312"),
+    ("manganese_100g", "315"),
+    ("selenium_100g", "317"),
     ("vitamin-a_100g", "320"),
     ("vitamin-c_100g", "401"),
     ("vitamin-d_100g", "328"),
+    ("vitamin-b1_100g", "404"),
+    ("vitamin-b2_100g", "405"),
+    ("vitamin-pp_100g", "406"),
+    ("vitamin-b6_100g", "415"),
+    ("vitamin-b9_100g", "417"),
+    ("vitamin-b12_100g", "418"),
+    ("vitamin-k_100g", "430"),
 ];
 
 /// USDA nutrient numbers that map onto the macro columns instead of the
@@ -93,14 +124,7 @@ impl ExternalSource {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct ExternalNutrient {
-    pub id: String,
-    pub name: String,
-    pub category: String,
-    pub amount: f64,
-    pub unit: String,
-}
+pub type ExternalNutrient = NutrientValue;
 
 /// A remote record, normalized to the local API's vocabulary.
 #[derive(Debug, Clone, Serialize)]
@@ -116,6 +140,8 @@ pub struct ExternalIngredient {
     pub carbs: Option<f64>,
     pub fat: Option<f64>,
     pub fiber: Option<f64>,
+    /// Grams in one serving, when the provider reports a weight per serving.
+    pub serving_size: Option<f64>,
     pub nutrients: Vec<ExternalNutrient>,
     /// Local ingredient id when this record was already imported.
     pub imported_id: Option<i64>,
@@ -434,6 +460,7 @@ struct LocalIngredient {
     carbs: Option<f64>,
     fat: Option<f64>,
     fiber: Option<f64>,
+    serving_size: Option<f64>,
 }
 
 async fn local_ingredient(
@@ -477,6 +504,7 @@ async fn local_ingredient(
         carbs: local.carbs,
         fat: local.fat,
         fiber: local.fiber,
+        serving_size: local.serving_size,
         nutrients,
         imported_id: Some(local.id),
     }))
@@ -521,6 +549,12 @@ struct OffProduct {
     brands: Json,
     #[serde(default)]
     nutriments: Json,
+    #[serde(rename = "serving_quantity")]
+    serving_quantity: Option<Json>,
+    #[serde(rename = "serving_quantity_unit")]
+    serving_quantity_unit: Option<String>,
+    #[serde(rename = "serving_size")]
+    serving_label: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -532,8 +566,15 @@ struct OffProductResponse {
 #[derive(Debug, Deserialize)]
 struct OffSearchResponse {
     #[serde(default)]
-    hits: Vec<OffProduct>,
+    hits: Vec<OffSearchHit>,
     count: Option<i64>,
+}
+
+/// The search index only carries a product summary: nutrient values are not
+/// part of it, so a hit is resolved to its full product record before import.
+#[derive(Debug, Deserialize)]
+struct OffSearchHit {
+    code: Option<String>,
 }
 
 async fn search_openfoodfacts(
@@ -549,7 +590,7 @@ async fn search_openfoodfacts(
             ("q", query.to_string()),
             ("page", page.to_string()),
             ("page_size", limit.to_string()),
-            ("fields", "code,product_name,brands,nutriments".to_string()),
+            ("fields", "code".to_string()),
         ])
         .send()
         .await
@@ -557,8 +598,16 @@ async fn search_openfoodfacts(
 
     let body: OffSearchResponse = json_body(response, "Open Food Facts").await?;
 
-    let results = body
+    let codes: Vec<String> = body
         .hits
+        .into_iter()
+        .filter_map(|hit| hit.code)
+        .map(|code| code.trim().to_owned())
+        .filter(|code| !code.is_empty())
+        .collect();
+
+    let products = resolve_off_products(client, codes).await;
+    let results = products
         .into_iter()
         .map(|product| off_to_ingredient(product, defs))
         .collect();
@@ -566,15 +615,46 @@ async fn search_openfoodfacts(
     Ok((results, body.count))
 }
 
-async fn lookup_openfoodfacts(
-    client: &Client,
-    defs: &NutrientDefinitions,
-    code: &str,
-) -> Result<Option<ExternalIngredient>, RemoteError> {
+/// Turns search hits into full product records, preserving the ranking. A hit
+/// that cannot be resolved is dropped instead of failing the whole page.
+async fn resolve_off_products(client: &Client, codes: Vec<String>) -> Vec<OffProduct> {
+    let mut products: Vec<Option<OffProduct>> = Vec::new();
+    products.resize_with(codes.len(), || None);
+
+    let permits = Arc::new(Semaphore::new(OFF_RESOLVE_CONCURRENCY));
+    let mut tasks = JoinSet::new();
+
+    for (index, code) in codes.into_iter().enumerate() {
+        let client = client.clone();
+        let permits = permits.clone();
+
+        tasks.spawn(async move {
+            let _permit = permits.acquire_owned().await.ok()?;
+            let product = fetch_off_product(&client, &code).await.ok().flatten()?;
+
+            Some((index, product))
+        });
+    }
+
+    while let Some(joined) = tasks.join_next().await {
+        if let Ok(Some((index, product))) = joined {
+            products[index] = Some(product);
+        }
+    }
+
+    products.into_iter().flatten().collect()
+}
+
+/// Fetches one product record, or `None` when Open Food Facts does not know
+/// the code.
+async fn fetch_off_product(client: &Client, code: &str) -> Result<Option<OffProduct>, RemoteError> {
     let url = OFF_PRODUCT_URL.replace("{code}", code);
     let response = client
         .get(url)
-        .query(&[("fields", "code,product_name,brands,nutriments")])
+        .query(&[(
+            "fields",
+            "code,product_name,brands,nutriments,serving_quantity,serving_quantity_unit,serving_size",
+        )])
         .send()
         .await
         .map_err(upstream)?;
@@ -590,17 +670,31 @@ async fn lookup_openfoodfacts(
         return Ok(None);
     }
 
-    Ok(body.product.map(|product| off_to_ingredient(product, defs)))
+    Ok(body.product)
+}
+
+async fn lookup_openfoodfacts(
+    client: &Client,
+    defs: &NutrientDefinitions,
+    code: &str,
+) -> Result<Option<ExternalIngredient>, RemoteError> {
+    Ok(fetch_off_product(client, code)
+        .await?
+        .map(|product| off_to_ingredient(product, defs)))
 }
 
 fn off_to_ingredient(product: OffProduct, defs: &NutrientDefinitions) -> ExternalIngredient {
+    let serving_size = off_serving_size(&product);
     let code = product.code.unwrap_or_default();
     let name = product
         .product_name
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| code.clone());
 
-    let macros = off_macros(&product.nutriments);
+    let mut macros = off_macros(&product.nutriments);
+    let mut nutrients = off_nutrients(&product.nutriments, defs);
+
+    standardize(&mut macros, &mut nutrients, defs);
 
     ExternalIngredient {
         source: ExternalSource::OpenFoodFacts,
@@ -614,9 +708,38 @@ fn off_to_ingredient(product: OffProduct, defs: &NutrientDefinitions) -> Externa
         carbs: macros.carbs,
         fat: macros.fat,
         fiber: macros.fiber,
-        nutrients: off_nutrients(&product.nutriments, defs),
+        serving_size,
+        nutrients,
         imported_id: None,
     }
+}
+
+/// The serving weight of an Open Food Facts product. `serving_quantity` is the
+/// numeric form; labels such as "1 tbsp (15 g)" are only trusted when they
+/// carry a gram amount.
+fn off_serving_size(product: &OffProduct) -> Option<f64> {
+    let unit = product
+        .serving_quantity_unit
+        .as_deref()
+        .unwrap_or("g")
+        .trim()
+        .to_ascii_lowercase();
+
+    if !unit.is_empty() && unit != "g" {
+        return None;
+    }
+
+    product
+        .serving_quantity
+        .as_ref()
+        .and_then(json_f64)
+        .filter(|grams| grams.is_finite() && *grams > 0.0)
+        .or_else(|| {
+            product
+                .serving_label
+                .as_deref()
+                .and_then(serving_grams_from_label)
+        })
 }
 
 #[derive(Debug, Deserialize)]
@@ -636,6 +759,10 @@ struct UsdaFood {
     brand_owner: Option<String>,
     #[serde(rename = "foodNutrients", default)]
     food_nutrients: Vec<UsdaNutrient>,
+    #[serde(rename = "servingSize")]
+    serving_size: Option<f64>,
+    #[serde(rename = "servingSizeUnit")]
+    serving_size_unit: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -656,6 +783,10 @@ struct UsdaFoodDetail {
     brand_owner: Option<String>,
     #[serde(rename = "foodNutrients", default)]
     food_nutrients: Vec<UsdaDetailedNutrient>,
+    #[serde(rename = "servingSize")]
+    serving_size: Option<f64>,
+    #[serde(rename = "servingSizeUnit")]
+    serving_size_unit: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -718,6 +849,7 @@ async fn search_usda(
                 food.fdc_id,
                 food.description.unwrap_or_default(),
                 food.brand_owner,
+                usda_serving_size(food.serving_size, food.serving_size_unit.as_deref()),
                 &amounts,
                 defs,
             )
@@ -769,9 +901,20 @@ async fn lookup_usda(
         id,
         body.description.unwrap_or_default(),
         body.brand_owner,
+        usda_serving_size(body.serving_size, body.serving_size_unit.as_deref()),
         &amounts,
         defs,
     )))
+}
+
+/// USDA reports a serving size with a unit that is sometimes a household
+/// measure; only gram amounts describe a mass.
+fn usda_serving_size(size: Option<f64>, unit: Option<&str>) -> Option<f64> {
+    let size = size?;
+    let unit = unit?.trim().to_ascii_lowercase();
+    let is_mass = matches!(unit.as_str(), "g" | "gram" | "grams");
+
+    (is_mass && size.is_finite() && size > 0.0).then_some(size)
 }
 
 /// USDA nutrient amounts are keyed by nutrient number; units come from the
@@ -780,6 +923,7 @@ fn usda_to_ingredient(
     fdc_id: i64,
     description: String,
     brand_owner: Option<String>,
+    serving_size: Option<f64>,
     amounts: &[(String, Option<String>, f64)],
     defs: &NutrientDefinitions,
 ) -> ExternalIngredient {
@@ -790,13 +934,16 @@ fn usda_to_ingredient(
             .map(|(_, _, value)| *value)
     };
 
-    let macros = fill_missing_kcal(Macros {
+    let mut macros = Macros {
         kcal: macro_amount("208"),
         protein: macro_amount("203"),
         carbs: macro_amount("205"),
         fat: macro_amount("204"),
         fiber: macro_amount("291"),
-    });
+    };
+    let mut nutrients = usda_nutrients(amounts, defs);
+
+    standardize(&mut macros, &mut nutrients, defs);
 
     let source_id = fdc_id.to_string();
     let name = if description.trim().is_empty() {
@@ -816,7 +963,8 @@ fn usda_to_ingredient(
         carbs: macros.carbs,
         fat: macros.fat,
         fiber: macros.fiber,
-        nutrients: usda_nutrients(amounts, defs),
+        serving_size,
+        nutrients,
         imported_id: None,
     }
 }
@@ -845,14 +993,14 @@ fn usda_nutrients(
 }
 
 fn off_macros(nutriments: &Json) -> Macros {
-    fill_missing_kcal(Macros {
+    Macros {
         kcal: nutriment(nutriments, "energy-kcal_100g")
             .or_else(|| nutriment(nutriments, "energy-kj_100g").map(kj_to_kcal)),
         protein: nutriment(nutriments, "proteins_100g"),
         carbs: nutriment(nutriments, "carbohydrates_100g"),
         fat: nutriment(nutriments, "fat_100g"),
         fiber: nutriment(nutriments, "fiber_100g"),
-    })
+    }
 }
 
 fn off_nutrients(nutriments: &Json, defs: &NutrientDefinitions) -> Vec<ExternalNutrient> {
@@ -875,18 +1023,8 @@ fn off_nutrients(nutriments: &Json, defs: &NutrientDefinitions) -> Vec<ExternalN
 }
 
 // ---------------------------------------------------------------------------
-// Nutrient catalogue and unit conversion
+// Nutrient catalogue
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, FromQueryResult)]
-struct NutrientDefinition {
-    id: String,
-    name: String,
-    category: String,
-    default_unit: String,
-}
-
-type NutrientDefinitions = HashMap<String, NutrientDefinition>;
 
 /// The nutrient catalogue never changes while the process runs, so it is read
 /// once and reused by every provider request.
@@ -910,32 +1048,6 @@ async fn nutrient_definitions(
         .await
 }
 
-/// Grams per unit, used to convert provider amounts into the unit the local
-/// catalogue stores for that nutrient.
-fn grams_per_unit(unit: &str) -> Option<f64> {
-    // Providers are inconsistent about case (USDA sends "UG", the catalogue
-    // stores "µg"), so compare lowercased.
-    match unit.trim().to_lowercase().as_str() {
-        "g" | "gram" | "grams" => Some(1.0),
-        "mg" | "milligram" | "milligrams" => Some(1e-3),
-        "µg" | "μg" | "ug" | "mcg" | "microgram" | "micrograms" => Some(1e-6),
-        _ => None,
-    }
-}
-
-fn convert_amount(value: f64, from: &str, to: &str) -> Option<f64> {
-    match (grams_per_unit(from), grams_per_unit(to)) {
-        (Some(from), Some(to)) => Some(value * from / to),
-        // Units that are not masses (IU, kcal, ...) only pass through unchanged.
-        _ if from.trim().eq_ignore_ascii_case(to.trim()) => Some(value),
-        _ => None,
-    }
-}
-
-fn round(value: f64) -> f64 {
-    (value * 1_000_000.0).round() / 1_000_000.0
-}
-
 fn kj_to_kcal(kilojoules: f64) -> f64 {
     kilojoules / 4.184
 }
@@ -943,28 +1055,6 @@ fn kj_to_kcal(kilojoules: f64) -> f64 {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Default)]
-struct Macros {
-    kcal: Option<f64>,
-    protein: Option<f64>,
-    carbs: Option<f64>,
-    fat: Option<f64>,
-    fiber: Option<f64>,
-}
-
-/// Providers frequently omit energy; derive it with Atwater factors when the
-/// three macros are known.
-fn fill_missing_kcal(mut macros: Macros) -> Macros {
-    if macros.kcal.is_none() {
-        if let (Some(protein), Some(carbs), Some(fat)) = (macros.protein, macros.carbs, macros.fat)
-        {
-            macros.kcal = Some(protein * 4.0 + carbs * 4.0 + fat * 9.0);
-        }
-    }
-
-    macros
-}
 
 fn nutriment(nutriments: &Json, key: &str) -> Option<f64> {
     json_f64(nutriments.get(key)?)
@@ -1083,6 +1173,7 @@ async fn insert(db: &DatabaseConnection, item: &ExternalIngredient) -> Result<i6
             Value::Double(Some(item.carbs.unwrap_or(0.0))),
             Value::Double(Some(item.fat.unwrap_or(0.0))),
             Value::Double(Some(item.fiber.unwrap_or(0.0))),
+            Value::Double(item.serving_size),
             now.clone().into(),
             now.clone().into(),
             now.clone().into(),

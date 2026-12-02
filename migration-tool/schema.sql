@@ -13,6 +13,9 @@ CREATE TABLE IF NOT EXISTS ingredients (
     fat REAL NOT NULL DEFAULT 0,
     fiber REAL NOT NULL DEFAULT 0,
 
+    -- Grams in one serving, when the provider reports a weight per serving.
+    serving_size REAL,
+
     last_sync_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,

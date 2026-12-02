@@ -7,6 +7,7 @@ use utoipa::ToSchema;
 
 use crate::{
     entities::{ingredients, nutrients},
+    services::nutrition::{NutrientCategory, NutrientId, NutrientUnit},
     sql,
     utils::{clean_food_barcode, fts_query},
 };
@@ -29,17 +30,27 @@ pub struct FindIngredientResponse {
     pub carbs: f64,
     pub fat: f64,
     pub fiber: f64,
+    /// Grams in one serving, when the provider reports one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serving_size: Option<f64>,
     /// Present only for similarity results; omitted otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub similarity_distance: Option<f64>,
 }
 
-#[derive(Debug, Serialize, FromQueryResult, ToSchema)]
+#[derive(Debug, Clone, Serialize, FromQueryResult, ToSchema)]
 pub struct NutrientAmount {
+    /// Descriptive nutrient key, one of [`NutrientId`].
+    #[serde(serialize_with = "crate::services::nutrition::serialize_nutrient_id")]
+    #[schema(value_type = NutrientId)]
     pub id: String,
     pub name: String,
+    /// One of [`NutrientCategory`].
+    #[schema(value_type = NutrientCategory)]
     pub category: String,
     pub amount: f64,
+    /// One of [`NutrientUnit`].
+    #[schema(value_type = NutrientUnit)]
     pub unit: String,
 }
 
@@ -54,7 +65,11 @@ pub struct IngredientDetailResponse {
     pub carbs: f64,
     pub fat: f64,
     pub fiber: f64,
-    /// Full nutrient breakdown for this ingredient, ordered by category and name.
+    /// Grams in one serving, when the provider reports one.
+    pub serving_size: Option<f64>,
+    /// Full nutrient breakdown for this ingredient, ordered by category and
+    /// name. Every known nutrient is listed; amounts the ingredient does not
+    /// report are 0.
     pub nutrients: Vec<NutrientAmount>,
 }
 
@@ -99,6 +114,7 @@ struct IngredientRow {
     carbs: f64,
     fat: f64,
     fiber: f64,
+    serving_size: Option<f64>,
     similarity_distance: Option<f64>,
     total: i64,
 }
@@ -115,6 +131,7 @@ impl From<IngredientRow> for FindIngredientResponse {
             carbs: row.carbs,
             fat: row.fat,
             fiber: row.fiber,
+            serving_size: row.serving_size,
             similarity_distance: row.similarity_distance,
         }
     }
@@ -132,6 +149,7 @@ impl From<IngredientDetailResponse> for FindIngredientResponse {
             carbs: detail.carbs,
             fat: detail.fat,
             fiber: detail.fiber,
+            serving_size: detail.serving_size,
             similarity_distance: None,
         }
     }
@@ -407,7 +425,7 @@ pub async fn find_detail_by_id(
         return Ok(None);
     };
 
-    let stmt = Statement::from_sql_and_values(Sqlite, sql::INGREDIENT_NUTRIENTS, [id.into()]);
+    let stmt = Statement::from_sql_and_values(Sqlite, sql::ALL_INGREDIENT_NUTRIENTS, [id.into()]);
     let nutrients = NutrientAmount::find_by_statement(stmt).all(db).await?;
 
     Ok(Some(IngredientDetailResponse {
@@ -420,6 +438,7 @@ pub async fn find_detail_by_id(
         carbs: base.carbs,
         fat: base.fat,
         fiber: base.fiber,
+        serving_size: base.serving_size,
         nutrients,
     }))
 }
@@ -582,6 +601,8 @@ pub struct CreateIngredientRequest {
     pub fat: Option<f64>,
     /// Fiber per 100 g, in grams.
     pub fiber: Option<f64>,
+    /// Weight of one serving, in grams.
+    pub serving_size: Option<f64>,
 }
 
 #[derive(Debug)]
@@ -643,6 +664,15 @@ pub async fn create(
         }
     }
 
+    if payload
+        .serving_size
+        .is_some_and(|size| !size.is_finite() || size <= 0.0)
+    {
+        return Err(CreateIngredientError::Invalid(
+            "serving_size must be a finite, positive number of grams".into(),
+        ));
+    }
+
     let locale = normalise_locale(payload.locale.as_deref(), default_locale)
         .map_err(CreateIngredientError::Invalid)?;
 
@@ -678,6 +708,7 @@ pub async fn create(
         carbs: Set(Some(payload.carbs.unwrap_or(0.0))),
         fat: Set(Some(payload.fat.unwrap_or(0.0))),
         fiber: Set(Some(payload.fiber.unwrap_or(0.0))),
+        serving_size: Set(payload.serving_size),
         last_sync_at: Set(None),
         created_at: Set(now.clone()),
         updated_at: Set(now),
@@ -743,6 +774,10 @@ pub struct UpdateIngredientRequest {
     pub fat: Option<f64>,
     /// Fiber per 100 g, in grams.
     pub fiber: Option<f64>,
+    /// Weight of one serving, in grams; `null` clears it.
+    #[serde(default, deserialize_with = "deserialize_some")]
+    #[schema(value_type = Option<f64>)]
+    pub serving_size: Option<Option<f64>>,
     /// Nutrient amounts to set, or to remove by sending `"amount": null`.
     pub nutrients: Option<Vec<UpdateNutrientRequest>>,
 }
@@ -750,14 +785,18 @@ pub struct UpdateIngredientRequest {
 /// One nutrient amount in an update payload.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct UpdateNutrientRequest {
-    /// Nutrient id, as returned in an ingredient's `nutrients` list.
+    /// Descriptive nutrient key, as returned in an ingredient's `nutrients`
+    /// list; one of [`NutrientId`]. The legacy numeric id is still accepted.
+    #[schema(value_type = NutrientId)]
     pub id: String,
     /// New amount; `null` removes the nutrient from the ingredient. Omitting
     /// the field entirely is an error.
     #[serde(deserialize_with = "deserialize_some")]
     #[schema(value_type = Option<f64>)]
     pub amount: Option<Option<f64>>,
-    /// Unit of the amount, defaults to the nutrient's default unit.
+    /// Unit of the amount, defaults to the nutrient's default unit; one of
+    /// [`NutrientUnit`].
+    #[schema(value_type = Option<NutrientUnit>)]
     pub unit: Option<String>,
 }
 
@@ -867,6 +906,15 @@ pub async fn update(
         }
     }
 
+    if payload
+        .serving_size
+        .is_some_and(|size| size.is_some_and(|size| !size.is_finite() || size <= 0.0))
+    {
+        return Err(UpdateIngredientError::Invalid(
+            "serving_size must be a finite, positive number of grams".into(),
+        ));
+    }
+
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let txn = db.begin().await?;
 
@@ -883,6 +931,10 @@ pub async fn update(
 
     if barcode_provided {
         ingredient.barcode = Set(barcode);
+    }
+
+    if let Some(serving_size) = payload.serving_size {
+        ingredient.serving_size = Set(serving_size);
     }
 
     for (value, column) in [
@@ -910,20 +962,26 @@ pub async fn update(
 
     if let Some(nutrients) = payload.nutrients {
         for (index, nutrient) in nutrients.into_iter().enumerate() {
-            let nutrient_id = nutrient.id.trim().to_owned();
+            let raw_id = nutrient.id.trim();
 
-            if nutrient_id.is_empty() {
+            if raw_id.is_empty() {
                 return Err(UpdateIngredientError::Invalid(
                     "nutrient id must not be empty".into(),
                 ));
             }
+
+            // Clients send the descriptive key; the database is keyed by the
+            // catalogue id. A raw catalogue id keeps working for old clients.
+            let nutrient_id = NutrientId::from_key(raw_id)
+                .map(|nutrient| nutrient.catalogue_id().to_owned())
+                .unwrap_or_else(|| raw_id.to_owned());
 
             let Some(definition) = nutrients::Entity::find_by_id(nutrient_id.clone())
                 .one(&txn)
                 .await?
             else {
                 return Err(UpdateIngredientError::Invalid(format!(
-                    "unknown nutrient id \"{nutrient_id}\""
+                    "unknown nutrient id \"{raw_id}\""
                 )));
             };
 
@@ -941,14 +999,14 @@ pub async fn update(
                 Some(None) => continue,
                 None => {
                     return Err(UpdateIngredientError::Invalid(format!(
-                        "nutrient {nutrient_id}: amount is required (use null to remove it)"
+                        "nutrient {raw_id}: amount is required (use null to remove it)"
                     )));
                 }
             };
 
             if !amount.is_finite() || amount < 0.0 {
                 return Err(UpdateIngredientError::Invalid(format!(
-                    "nutrient {nutrient_id}: amount must be a finite, non-negative number"
+                    "nutrient {raw_id}: amount must be a finite, non-negative number"
                 )));
             }
 
@@ -956,7 +1014,7 @@ pub async fn update(
                 Some(unit) if unit.chars().count() <= MAX_UNIT_CHARS => unit,
                 Some(_) => {
                     return Err(UpdateIngredientError::Invalid(format!(
-                        "nutrient {nutrient_id}: unit must be at most {MAX_UNIT_CHARS} characters"
+                        "nutrient {raw_id}: unit must be at most {MAX_UNIT_CHARS} characters"
                     )));
                 }
                 None => definition.default_unit,

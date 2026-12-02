@@ -268,14 +268,14 @@ async fn create_ingredient(
     get,
     path = "/ingredients/{id}",
     operation_id = "ingredients.get",
-    description = "Find ingredient by id.",
+    description = "Find ingredient by id, with its full nutrient breakdown.",
     tag = "Ingredients",
     params(
         ("id" = i64, Path, description = "Ingredient id"),
         ("Accept-Language" = Option<String>, Header, description = "Preferred locale: en, pt, es, fr (default en)"),
     ),
     responses(
-        (status = 200, description = "A single ingredient with its nutrients", body = IngredientDetailResponse),
+        (status = 200, description = "A single ingredient with every known nutrient (0 when not reported)", body = IngredientDetailResponse),
         (status = 404, description = "Ingredient not found"),
     ),
 )]

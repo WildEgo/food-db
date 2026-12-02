@@ -8,7 +8,7 @@ A high-performance nutrition and ingredient service built on **Axum**, **SeaORM*
 - **Fast Full-Text Search**: SQLite FTS5 indexes over localized names and brands. Search is accent- and case-insensitive (`acucar` matches `Açúcar`), matches every term as a token prefix (`yog lig` matches `Yogurt Light`), and ranks results with bm25.
 - **Macro Filters & Sorting**: Bracket-style numeric bounds (`?protein[gte]=10&kcal[lte]=200`), brand filters, pagination, and sorting by `kcal`, `protein`, `carbs`, `fat` or `fiber`.
 - **Barcode Lookup**: Exact GTIN-8/12/13/14 matching with check-digit validation; 12-digit codes are normalized to 13 digits.
-- **External Fallback**: A local miss is answered inline by querying Open Food Facts (and USDA when configured), importing the hits, and returning ordinary ingredients with local ids. When local matches exist, the provider refresh runs in the background so the response is never delayed.
+- **External Fallback**: A local miss is answered inline by querying Open Food Facts (and USDA when configured), importing the hits, and returning ordinary ingredients with local ids. When local matches exist, the provider refresh runs in the background so the response is never delayed. Open Food Facts search hits carry no nutrient values in the search index, so each hit is resolved to its full product record before it is imported.
 - **Nutritional Similarity**: Neighbours ranked by macro ratio (share of calories from each macro) or absolute totals, with a short-lived in-process cache.
 - **Custom Ingredients**: Create and partially update ingredients, including per-nutrient amounts, without touching a provider.
 - **HTTP Caching**: Strong `ETag` generation, `Cache-Control: public, max-age=60`, and conditional request handling (`304 Not Modified`) on the ingredient endpoints.
@@ -48,17 +48,37 @@ Calling `GET /ingredients/1141` returns:
   "carbs": 6.2,
   "fat": 1.2,
   "fiber": 0.0,
+  "serving_size": 125.0,
   "nutrients": [
     {
-      "id": "307",
+      "id": "sodium",
       "name": "Sodium",
-      "category": "Minerals",
+      "category": "minerals",
       "amount": 0.06,
+      "unit": "g"
+    },
+    {
+      "id": "calcium",
+      "name": "Calcium",
+      "category": "minerals",
+      "amount": 0.12,
       "unit": "g"
     }
   ]
 }
 ```
+
+`serving_size` is the gram weight of one serving when the provider reports one (`null` otherwise); it is stored as reported and no per-serving values are derived. The `nutrients` list always covers the whole nutrient catalogue, ordered by category and name: an amount the ingredient does not report is `0`, never missing. This holds for both provider imports and custom ingredients, so a client never has to guess which nutrient ids are present.
+
+Nutrient keys are documented as enums in the OpenAPI schema, so generated clients get constants instead of free-form strings:
+
+- `NutrientId`: every nutrient as a descriptive key (`"sodium"`, `"salt"`, `"vitamin-a-rae"`, `"sfa-4-0-butyric"`, `"omega-3"`, ...).
+- `NutrientCategory`: `general`, `carbs`, `lipids`, `proteins`, `vitamins`, `minerals`.
+- `NutrientUnit`: `g`, `mg`, `µg`, `kj`, `iu`.
+
+The database keeps its numeric catalogue ids internally, so every key maps back one-to-one (`sodium` ↔ `307`, `salt` ↔ `10307`). Responses only expose the descriptive keys, and `PATCH /ingredients/{id}` still accepts the legacy numeric id besides the key. The API keeps working for a nutrient added upstream that is not in the enum yet; the enums describe the set to rely on today.
+
+Serving weights are imported from Open Food Facts (`serving_quantity`, or a gram amount parsed from a label such as `1 tbsp (15 g)`) and USDA (`servingSize` when its unit is grams). Volume servings (ml) are ignored, since they do not describe a mass. `PATCH /ingredients/{id}` accepts `serving_size` and `null` clears it; the column is added to an existing database on startup and by `food-db-migrate`.
 
 List and search results use a slimmer shape without `nutrients`, wrapped in pagination metadata:
 
@@ -86,7 +106,7 @@ List and search results use a slimmer shape without `nutrients`, wrapped in pagi
 }
 ```
 
-`similarity_distance` is added to each item only on `/ingredients/{id}/similar`.
+`similarity_distance` is added to each item only on `/ingredients/{id}/similar`, and `serving_size` is included when the ingredient has a serving weight.
 
 ---
 
@@ -165,7 +185,7 @@ curl -X POST http://localhost:8082/ingredients \
 ```bash
 curl -X PATCH http://localhost:8082/ingredients/1141 \
   -H 'Content-Type: application/json' \
-  -d '{"brand":null,"nutrients":[{"id":"307","amount":0.04}]}'
+  -d '{"brand":null,"nutrients":[{"id":"sodium","amount":0.04}]}'
 ```
 
 `DELETE /ingredients/{id}` removes the ingredient, its localized names and its nutrient amounts, and answers `204 No Content` (`404` when the id is unknown):
@@ -208,6 +228,19 @@ Supported locales: `en`, `pt`, `es`, `fr`. The locale also selects the default l
 - **USDA FoodData Central** is used as a second search pass when Open Food Facts returns nothing. It needs `USDA_API_KEY`: without it those endpoints report that they are unavailable rather than failing with a generic upstream error.
 
 Imported records are normalized into the local schema and given a local id, so search results, details and similarity all keep working offline afterwards. Provider lookups run at most once per query per 10 minutes, and a failing provider never surfaces as a broken search.
+
+### Nutrient Normalization
+
+Both providers are converted to one canonical vocabulary before they are stored, so a USDA and an Open Food Facts record expose the same nutrient ids, names and units per 100 g. Every import then pre-calculates the values a provider omitted and stores them alongside the reported ones (a reported value always wins):
+
+- **Energy**: kcal from kJ, or the Atwater estimate (`4/4/9`) when only macros are known, plus the matching kJ value.
+- **Sodium ↔ salt**: salt is `sodium × 2.5 / 1000`, sodium is `salt × 400`, so EU labels (salt) and US labels (sodium) are comparable.
+- **Protein**: derived from nitrogen with the standard `× 6.25` factor when protein is not reported.
+- **Folate**: total folate from food folate + folic acid, and folate DFE (`food folate + 1.7 × folic acid`) when absent.
+- **Vitamin A**: RAE from IU (`× 0.3`) or beta-carotene (`÷ 12`).
+- **Fatty acids**: total sugars, saturated fat, monounsaturated fat and polyunsaturated fat from their individual components, plus Omega-3, Omega-6 and Omega-9 aggregates.
+
+Open Food Facts keys are mapped onto the same ids, including monounsaturated/polyunsaturated fat, Omega-3/6/9, starch, water, the B vitamins and the common minerals. The Omega aggregates are seeded into the `nutrients` table on startup.
 
 The catalogue can be refreshed in bulk from the upstream Postgres database with the bundled `food-db-migrate` tool (see below).
 
@@ -305,6 +338,7 @@ src/
   middlewares/         Locale resolution and ETag/cache headers
   services/
     ingredients.rs     Search, detail, create and update
+    nutrition.rs       Canonical nutrients, unit conversion and derivation
     remote.rs          Open Food Facts / USDA fallback and import
     similarity.rs      Neighbour ranking and its cache
   sql/                 Query text as standalone .sql files, embedded at compile time

@@ -84,6 +84,7 @@ SELECT
     COALESCE(CAST(i.carbs AS REAL), 0.0) AS carbs,
     COALESCE(CAST(i.fat AS REAL), 0.0) AS fat,
     COALESCE(CAST(i.fiber AS REAL), 0.0) AS fiber,
+    i.serving_size AS serving_size,
     NULL AS similarity_distance,
     p.total
 FROM page p

@@ -153,6 +153,30 @@ def fetch_all(pg, query):
         return cursor.fetchall()
 
 
+# Additive schema changes made after a column was introduced. `schema.sql` uses
+# `CREATE TABLE IF NOT EXISTS`, so an existing catalogue keeps its old columns;
+# this list keeps the tool working against a database built by an older release.
+ADDED_COLUMNS = {
+    "ingredients": {
+        "serving_size": "REAL",
+    },
+}
+
+
+def ensure_schema_columns(db):
+    """Adds any column from `ADDED_COLUMNS` the database is missing."""
+    for table, columns in ADDED_COLUMNS.items():
+        existing = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+
+        for name, definition in columns.items():
+            if name in existing:
+                continue
+
+            print(f"Adding column {table}.{name}...")
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+
+
+
 def migrate():
     print("Connecting to Supabase...")
 
@@ -257,6 +281,7 @@ def migrate():
 
     try:
         db.executescript(read_schema())
+        ensure_schema_columns(db)
 
         with db:
             # Full refresh: safe to rerun without duplicate records.

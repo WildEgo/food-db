@@ -26,6 +26,9 @@ pub struct Model {
     pub fat: Option<f64>,
     #[sea_orm(column_type = "Double", nullable)]
     pub fiber: Option<f64>,
+    /// Grams in one serving, when the provider reports a weight per serving.
+    #[sea_orm(column_type = "Double", nullable)]
+    pub serving_size: Option<f64>,
     #[sea_orm(column_type = "Text", nullable)]
     pub last_sync_at: Option<String>,
     #[sea_orm(column_type = "Text")]
