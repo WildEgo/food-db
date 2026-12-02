@@ -207,21 +207,24 @@ jobs:
             exit 1
           fi
 
-          tag="$GITHUB_SHA"
+          tag="openapi-$GITHUB_SHA"
+
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "Release $tag already exists"
             exit 0
           fi
 
           previous="$(gh release list --limit 200 --json tagName,publishedAt \
-            --jq '[.[] | select(.tagName | test("^[0-9a-f]{40}$"))] | sort_by(.publishedAt) | last | .tagName // empty')"
+            --jq '[.[] | select(.tagName | test("^openapi-[0-9a-f]{40}$"))] | sort_by(.publishedAt) | last | .tagName // empty')"
 
           if [ -n "$previous" ]; then
             gh release download "$previous" --pattern openapi.json --output openapi.previous.json
+
             if cmp -s openapi.json openapi.previous.json; then
               echo "OpenAPI schema matches $previous"
               exit 0
             fi
+
             echo "OpenAPI schema differs from $previous"
           else
             echo "No previous OpenAPI release"
