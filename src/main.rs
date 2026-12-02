@@ -481,6 +481,13 @@ async fn docs_redirect() -> Redirect {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // `food-db --openapi` prints the schema and exits before any database or
+    // network setup. The release workflow uses this to publish openapi.json.
+    if std::env::args().skip(1).any(|arg| arg == "--openapi") {
+        println!("{}", ApiDoc::openapi().to_pretty_json()?);
+        return Ok(());
+    }
+
     logging::init();
 
     let db = database::connect().await?;

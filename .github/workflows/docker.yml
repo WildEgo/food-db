@@ -9,6 +9,10 @@ name: Docker image
 # the per-architecture digests into the published tags. Before, all three ran in
 # one emulated build where the slowest (32-bit ARM under QEMU) gated everything,
 # which is what made a run take well over an hour.
+#
+# Pushes to the default branch also publish openapi.json as a GitHub release
+# tagged with the full commit hash, and only when the generated schema differs
+# from the previous schema release.
 on:
   push:
     branches: [main, master]
@@ -171,3 +175,60 @@ jobs:
 
       - name: Inspect
         run: docker buildx imagetools inspect ${{ env.IMAGE }}:${{ steps.meta.outputs.version }}
+
+  # Release the generated schema as openapi.json. The tag is the full commit
+  # hash, so each published schema points at the commit that produced it.
+  # Unchanged schemas do not get a new release.
+  openapi:
+    name: publish OpenAPI schema
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' && (github.ref_name == 'main' || github.ref_name == 'master')
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Generate openapi.json
+        run: cargo run --quiet --locked -- --openapi > openapi.json
+
+      - name: Publish release when the schema changed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [ ! -s openapi.json ]; then
+            echo "Generated openapi.json is empty" >&2
+            exit 1
+          fi
+
+          tag="$GITHUB_SHA"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists"
+            exit 0
+          fi
+
+          previous="$(gh release list --limit 200 --json tagName,publishedAt \
+            --jq '[.[] | select(.tagName | test("^[0-9a-f]{40}$"))] | sort_by(.publishedAt) | last | .tagName // empty')"
+
+          if [ -n "$previous" ]; then
+            gh release download "$previous" --pattern openapi.json --output openapi.previous.json
+            if cmp -s openapi.json openapi.previous.json; then
+              echo "OpenAPI schema matches $previous"
+              exit 0
+            fi
+            echo "OpenAPI schema differs from $previous"
+          else
+            echo "No previous OpenAPI release"
+          fi
+
+          gh release create "$tag" openapi.json \
+            --target "$GITHUB_SHA" \
+            --title "OpenAPI ${GITHUB_SHA:0:7}" \
+            --notes "OpenAPI schema generated from ${GITHUB_SHA}." \
+            --latest=false
