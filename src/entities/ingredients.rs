@@ -29,6 +29,10 @@ pub struct Model {
     /// Grams in one serving, when the provider reports a weight per serving.
     #[sea_orm(column_type = "Double", nullable)]
     pub serving_size: Option<f64>,
+    /// Name of one serving, e.g. "pill" or "scoop", so clients can count
+    /// servings instead of weighing them.
+    #[sea_orm(column_type = "Text", nullable)]
+    pub serving_unit: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
     pub last_sync_at: Option<String>,
     #[sea_orm(column_type = "Text")]

@@ -33,6 +33,10 @@ pub struct FindIngredientResponse {
     /// Grams in one serving, when the provider reports one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub serving_size: Option<f64>,
+    /// Name of one serving, e.g. "pill" or "scoop"; one unit weighs
+    /// `serving_size` grams.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serving_unit: Option<String>,
     /// Present only for similarity results; omitted otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub similarity_distance: Option<f64>,
@@ -67,6 +71,9 @@ pub struct IngredientDetailResponse {
     pub fiber: f64,
     /// Grams in one serving, when the provider reports one.
     pub serving_size: Option<f64>,
+    /// Name of one serving, e.g. "pill" or "scoop"; one unit weighs
+    /// `serving_size` grams.
+    pub serving_unit: Option<String>,
     /// Full nutrient breakdown for this ingredient, ordered by category and
     /// name. Every known nutrient is listed; amounts the ingredient does not
     /// report are 0.
@@ -115,6 +122,7 @@ struct IngredientRow {
     fat: f64,
     fiber: f64,
     serving_size: Option<f64>,
+    serving_unit: Option<String>,
     similarity_distance: Option<f64>,
     total: i64,
 }
@@ -132,6 +140,7 @@ impl From<IngredientRow> for FindIngredientResponse {
             fat: row.fat,
             fiber: row.fiber,
             serving_size: row.serving_size,
+            serving_unit: row.serving_unit,
             similarity_distance: row.similarity_distance,
         }
     }
@@ -150,6 +159,7 @@ impl From<IngredientDetailResponse> for FindIngredientResponse {
             fat: detail.fat,
             fiber: detail.fiber,
             serving_size: detail.serving_size,
+            serving_unit: detail.serving_unit,
             similarity_distance: None,
         }
     }
@@ -439,6 +449,7 @@ pub async fn find_detail_by_id(
         fat: base.fat,
         fiber: base.fiber,
         serving_size: base.serving_size,
+        serving_unit: base.serving_unit,
         nutrients,
     }))
 }
@@ -577,6 +588,7 @@ const CUSTOM_SOURCE: &str = "custom";
 const MAX_NAME_CHARS: usize = 200;
 const MAX_BRAND_CHARS: usize = 200;
 const MAX_LOCALE_CHARS: usize = 16;
+const MAX_SERVING_UNIT_CHARS: usize = 32;
 
 /// Payload for `POST /ingredients`. Every nutrient value is per 100 g and
 /// optional; omitted (or `null`) values are stored as `0`.
@@ -603,6 +615,11 @@ pub struct CreateIngredientRequest {
     pub fiber: Option<f64>,
     /// Weight of one serving, in grams.
     pub serving_size: Option<f64>,
+    /// Name of one serving, e.g. "pill" or "scoop". One unit weighs
+    /// `serving_size` grams, so to log a supplement whose label values are per
+    /// pill, submit the label values as the per-100 g values with
+    /// `serving_unit: "pill"` and `serving_size: 100`.
+    pub serving_unit: Option<String>,
 }
 
 #[derive(Debug)]
@@ -673,6 +690,22 @@ pub async fn create(
         ));
     }
 
+    let serving_unit = trim_optional(payload.serving_unit);
+    if serving_unit
+        .as_ref()
+        .is_some_and(|unit| unit.chars().count() > MAX_SERVING_UNIT_CHARS)
+    {
+        return Err(CreateIngredientError::Invalid(format!(
+            "serving_unit must be at most {MAX_SERVING_UNIT_CHARS} characters"
+        )));
+    }
+
+    if serving_unit.is_some() && payload.serving_size.is_none() {
+        return Err(CreateIngredientError::Invalid(
+            "serving_unit requires serving_size, the number of grams in one unit".into(),
+        ));
+    }
+
     let locale = normalise_locale(payload.locale.as_deref(), default_locale)
         .map_err(CreateIngredientError::Invalid)?;
 
@@ -685,12 +718,12 @@ pub async fn create(
         None => None,
     };
 
-    if let Some(barcode) = &barcode {
-        if barcode_exists(db, barcode).await? {
-            return Err(CreateIngredientError::BarcodeExists(format!(
-                "an ingredient with barcode {barcode} already exists"
-            )));
-        }
+    if let Some(barcode) = &barcode
+        && barcode_exists(db, barcode).await?
+    {
+        return Err(CreateIngredientError::BarcodeExists(format!(
+            "an ingredient with barcode {barcode} already exists"
+        )));
     }
 
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -709,6 +742,7 @@ pub async fn create(
         fat: Set(Some(payload.fat.unwrap_or(0.0))),
         fiber: Set(Some(payload.fiber.unwrap_or(0.0))),
         serving_size: Set(payload.serving_size),
+        serving_unit: Set(serving_unit),
         last_sync_at: Set(None),
         created_at: Set(now.clone()),
         updated_at: Set(now),
@@ -778,6 +812,12 @@ pub struct UpdateIngredientRequest {
     #[serde(default, deserialize_with = "deserialize_some")]
     #[schema(value_type = Option<f64>)]
     pub serving_size: Option<Option<f64>>,
+    /// Name of one serving, e.g. "pill" or "scoop"; `null` or an empty string
+    /// clears it. One unit weighs `serving_size` grams, so setting a unit on an
+    /// ingredient without a serving weight is an error.
+    #[serde(default, deserialize_with = "deserialize_some")]
+    #[schema(value_type = Option<String>)]
+    pub serving_unit: Option<Option<String>>,
     /// Nutrient amounts to set, or to remove by sending `"amount": null`.
     pub nutrients: Option<Vec<UpdateNutrientRequest>>,
 }
@@ -841,7 +881,7 @@ pub async fn update(
         .ok_or_else(|| UpdateIngredientError::NotFound(format!("Ingredient {id} not found")))?;
 
     let name = match payload.name.as_deref().map(str::trim) {
-        Some(name) if name.is_empty() => {
+        Some("") => {
             return Err(UpdateIngredientError::Invalid(
                 "name must not be empty".into(),
             ));
@@ -858,7 +898,7 @@ pub async fn update(
     let locale = normalise_locale(payload.locale.as_deref(), default_locale)
         .map_err(UpdateIngredientError::Invalid)?;
 
-    let brand = payload.brand.map(|brand| trim_optional(brand));
+    let brand = payload.brand.map(trim_optional);
     if brand
         .as_ref()
         .and_then(|brand| brand.as_ref())
@@ -882,14 +922,14 @@ pub async fn update(
         None => None,
     };
 
-    if barcode_provided && barcode != existing.barcode {
-        if let Some(barcode) = &barcode {
-            if barcode_taken_by_other(db, barcode, id).await? {
-                return Err(UpdateIngredientError::BarcodeExists(format!(
-                    "an ingredient with barcode {barcode} already exists"
-                )));
-            }
-        }
+    if barcode_provided
+        && barcode != existing.barcode
+        && let Some(barcode) = &barcode
+        && barcode_taken_by_other(db, barcode, id).await?
+    {
+        return Err(UpdateIngredientError::BarcodeExists(format!(
+            "an ingredient with barcode {barcode} already exists"
+        )));
     }
 
     for (field, value) in [
@@ -915,6 +955,36 @@ pub async fn update(
         ));
     }
 
+    let serving_unit = payload.serving_unit.map(trim_optional);
+
+    if serving_unit
+        .as_ref()
+        .and_then(|unit| unit.as_ref())
+        .is_some_and(|unit| unit.chars().count() > MAX_SERVING_UNIT_CHARS)
+    {
+        return Err(UpdateIngredientError::Invalid(format!(
+            "serving_unit must be at most {MAX_SERVING_UNIT_CHARS} characters"
+        )));
+    }
+
+    // A unit is only meaningful together with the grams it weighs, so validate
+    // the record as it will be stored: a cleared size cannot leave a unit behind.
+    let final_serving_size = match payload.serving_size {
+        Some(size) => size,
+        None => existing.serving_size,
+    };
+    let final_serving_unit = serving_unit
+        .clone()
+        .unwrap_or_else(|| existing.serving_unit.clone());
+
+    if final_serving_unit.is_some() && final_serving_size.is_none() {
+        return Err(UpdateIngredientError::Invalid(
+            "serving_unit requires serving_size, the number of grams in one unit; \
+             clear serving_unit to remove the serving"
+                .into(),
+        ));
+    }
+
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let txn = db.begin().await?;
 
@@ -935,6 +1005,10 @@ pub async fn update(
 
     if let Some(serving_size) = payload.serving_size {
         ingredient.serving_size = Set(serving_size);
+    }
+
+    if let Some(serving_unit) = serving_unit {
+        ingredient.serving_unit = Set(serving_unit);
     }
 
     for (value, column) in [

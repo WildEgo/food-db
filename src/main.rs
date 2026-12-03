@@ -11,6 +11,7 @@ use axum::{
 use food_db::{
     database, logging,
     middlewares::{
+        auth,
         cache::cache_headers,
         locale::{Locale, locale_middleware},
     },
@@ -46,7 +47,6 @@ enum AppError {
     NotFound(String),
     BadRequest(String),
     Conflict(String),
-    Unauthorized,
     BadGateway(String),
     ServiceUnavailable(String),
     Internal(String),
@@ -58,7 +58,6 @@ impl IntoResponse for AppError {
             AppError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
             AppError::Conflict(msg) => (StatusCode::CONFLICT, msg),
-            AppError::Unauthorized => (StatusCode::UNAUTHORIZED, "Unauthorized".into()),
             AppError::BadGateway(msg) => (StatusCode::BAD_GATEWAY, msg),
             AppError::ServiceUnavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
             AppError::Internal(msg) => {
@@ -241,10 +240,12 @@ async fn find_ingredients(
     request_body = CreateIngredientRequest,
     params(
         ("Accept-Language" = Option<String>, Header, description = "Default locale for the name: en, pt, es, fr (default en)"),
+        ("Remote-Groups" = Option<String>, Header, description = "Forward-auth groups injected by the reverse proxy; must contain `food-admin`"),
     ),
     responses(
         (status = 201, description = "The custom ingredient was created; its id is returned in the Location header", body = IngredientDetailResponse),
         (status = 400, description = "The payload is invalid (empty name, negative macro, invalid barcode or locale)"),
+        (status = 403, description = "The `Remote-Groups` header does not contain `food-admin`"),
         (status = 409, description = "An ingredient with that barcode already exists"),
     ),
 )]
@@ -301,10 +302,12 @@ async fn get_ingredient(
     params(
         ("id" = i64, Path, description = "Ingredient id"),
         ("Accept-Language" = Option<String>, Header, description = "Default locale for the returned name: en, pt, es, fr (default en)"),
+        ("Remote-Groups" = Option<String>, Header, description = "Forward-auth groups injected by the reverse proxy; must contain `food-admin`"),
     ),
     responses(
         (status = 200, description = "The updated ingredient; omitted fields kept their value, `null` cleared brand/barcode or removed a nutrient amount", body = IngredientDetailResponse),
         (status = 400, description = "The payload is invalid (empty name, negative macro, invalid barcode, locale or nutrient id)"),
+        (status = 403, description = "The `Remote-Groups` header does not contain `food-admin`"),
         (status = 404, description = "Ingredient not found"),
         (status = 409, description = "Another ingredient already has that barcode"),
     ),
@@ -329,9 +332,11 @@ async fn update_ingredient(
     tag = "Ingredients",
     params(
         ("id" = i64, Path, description = "Ingredient id"),
+        ("Remote-Groups" = Option<String>, Header, description = "Forward-auth groups injected by the reverse proxy; must contain `food-admin`"),
     ),
     responses(
         (status = 204, description = "The ingredient was deleted"),
+        (status = 403, description = "The `Remote-Groups` header does not contain `food-admin`"),
         (status = 404, description = "Ingredient not found"),
     ),
 )]
@@ -466,7 +471,6 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
         SortOrder
     )),
 )]
-
 struct ApiDoc;
 
 /// Serves the generated OpenAPI schema.
@@ -522,6 +526,8 @@ async fn main() -> Result<()> {
         )
         .route("/ingredients/{id}/similar", get(similar_ingredients))
         .layer(axum::middleware::from_fn(locale_middleware))
+        // Behind the forward-auth proxy every write must come from an admin.
+        .layer(axum::middleware::from_fn(auth::require_admin))
         .layer(
             TraceLayer::new_for_http()
                 .make_span_with(DefaultMakeSpan::new().include_headers(false))

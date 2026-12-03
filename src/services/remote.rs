@@ -142,6 +142,9 @@ pub struct ExternalIngredient {
     pub fiber: Option<f64>,
     /// Grams in one serving, when the provider reports a weight per serving.
     pub serving_size: Option<f64>,
+    /// Name of one serving ("pill", "scoop", ...); providers do not report one,
+    /// so this is only set on custom ingredients.
+    pub serving_unit: Option<String>,
     pub nutrients: Vec<ExternalNutrient>,
     /// Local ingredient id when this record was already imported.
     pub imported_id: Option<i64>,
@@ -461,6 +464,7 @@ struct LocalIngredient {
     fat: Option<f64>,
     fiber: Option<f64>,
     serving_size: Option<f64>,
+    serving_unit: Option<String>,
 }
 
 async fn local_ingredient(
@@ -505,6 +509,7 @@ async fn local_ingredient(
         fat: local.fat,
         fiber: local.fiber,
         serving_size: local.serving_size,
+        serving_unit: local.serving_unit,
         nutrients,
         imported_id: Some(local.id),
     }))
@@ -709,6 +714,7 @@ fn off_to_ingredient(product: OffProduct, defs: &NutrientDefinitions) -> Externa
         fat: macros.fat,
         fiber: macros.fiber,
         serving_size,
+        serving_unit: None,
         nutrients,
         imported_id: None,
     }
@@ -964,6 +970,7 @@ fn usda_to_ingredient(
         fat: macros.fat,
         fiber: macros.fiber,
         serving_size,
+        serving_unit: None,
         nutrients,
         imported_id: None,
     }
@@ -1174,6 +1181,7 @@ async fn insert(db: &DatabaseConnection, item: &ExternalIngredient) -> Result<i6
             Value::Double(Some(item.fat.unwrap_or(0.0))),
             Value::Double(Some(item.fiber.unwrap_or(0.0))),
             Value::Double(item.serving_size),
+            Value::String(item.serving_unit.clone()),
             now.clone().into(),
             now.clone().into(),
             now.clone().into(),

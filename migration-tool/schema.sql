@@ -15,6 +15,9 @@ CREATE TABLE IF NOT EXISTS ingredients (
 
     -- Grams in one serving, when the provider reports a weight per serving.
     serving_size REAL,
+    -- Name of one serving ("pill", "scoop", ...), when a serving is counted
+    -- rather than weighed. One serving is one unit and weighs serving_size g.
+    serving_unit TEXT,
 
     last_sync_at TEXT,
     created_at TEXT NOT NULL,

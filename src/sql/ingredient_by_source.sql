@@ -12,6 +12,7 @@ SELECT
     COALESCE(CAST(i.fat AS REAL), 0.0) AS fat,
     COALESCE(CAST(i.fiber AS REAL), 0.0) AS fiber,
     i.serving_size AS serving_size,
+    i.serving_unit AS serving_unit,
     COALESCE(
         (
             SELECT il.name

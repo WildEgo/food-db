@@ -34,6 +34,7 @@ SELECT
     COALESCE(CAST(i.fat AS REAL), 0.0) AS fat,
     COALESCE(CAST(i.fiber AS REAL), 0.0) AS fiber,
     i.serving_size AS serving_size,
+    i.serving_unit AS serving_unit,
     (
         2.0 * ABS(i.kcal - r.kcal) / MAX(r.kcal, 10.0)
         + 3.0 * ABS(i.protein - r.protein) / MAX(r.protein, 5.0)

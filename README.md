@@ -49,6 +49,7 @@ Calling `GET /ingredients/1141` returns:
   "fat": 1.2,
   "fiber": 0.0,
   "serving_size": 125.0,
+  "serving_unit": null,
   "nutrients": [
     {
       "id": "sodium",
@@ -68,7 +69,7 @@ Calling `GET /ingredients/1141` returns:
 }
 ```
 
-`serving_size` is the gram weight of one serving when the provider reports one (`null` otherwise); it is stored as reported and no per-serving values are derived. The `nutrients` list always covers the whole nutrient catalogue, ordered by category and name: an amount the ingredient does not report is `0`, never missing. This holds for both provider imports and custom ingredients, so a client never has to guess which nutrient ids are present.
+`serving_size` is the gram weight of one serving when the provider reports one (`null` otherwise); it is stored as reported and no per-serving values are derived. `serving_unit` optionally names that serving (`"pill"`, `"scoop"`, ...), so a client can log counts instead of grams: one unit weighs exactly `serving_size` grams. The `nutrients` list always covers the whole nutrient catalogue, ordered by category and name: an amount the ingredient does not report is `0`, never missing. This holds for both provider imports and custom ingredients, so a client never has to guess which nutrient ids are present.
 
 Nutrient keys are documented as enums in the OpenAPI schema, so generated clients get constants instead of free-form strings:
 
@@ -78,7 +79,7 @@ Nutrient keys are documented as enums in the OpenAPI schema, so generated client
 
 The database keeps its numeric catalogue ids internally, so every key maps back one-to-one (`sodium` ↔ `307`, `salt` ↔ `10307`). Responses only expose the descriptive keys, and `PATCH /ingredients/{id}` still accepts the legacy numeric id besides the key. The API keeps working for a nutrient added upstream that is not in the enum yet; the enums describe the set to rely on today.
 
-Serving weights are imported from Open Food Facts (`serving_quantity`, or a gram amount parsed from a label such as `1 tbsp (15 g)`) and USDA (`servingSize` when its unit is grams). Volume servings (ml) are ignored, since they do not describe a mass. `PATCH /ingredients/{id}` accepts `serving_size` and `null` clears it; the column is added to an existing database on startup and by `food-db-migrate`.
+Serving weights are imported from Open Food Facts (`serving_quantity`, or a gram amount parsed from a label such as `1 tbsp (15 g)`) and USDA (`servingSize` when its unit is grams). Volume servings (ml) are ignored, since they do not describe a mass. Providers never report a `serving_unit`, so it is set by custom ingredients only. `PATCH /ingredients/{id}` accepts `serving_size` and `serving_unit`, and `null` clears either; a unit is rejected unless the ingredient ends up with a serving weight. The columns are added to an existing database on startup and by `food-db-migrate`.
 
 List and search results use a slimmer shape without `nutrients`, wrapped in pagination metadata:
 
@@ -106,7 +107,7 @@ List and search results use a slimmer shape without `nutrients`, wrapped in pagi
 }
 ```
 
-`similarity_distance` is added to each item only on `/ingredients/{id}/similar`, and `serving_size` is included when the ingredient has a serving weight.
+`similarity_distance` is added to each item only on `/ingredients/{id}/similar`, and `serving_size`/`serving_unit` are included when the ingredient has them.
 
 ---
 
@@ -177,26 +178,44 @@ curl "http://localhost:8082/ingredients/1141/similar?mode=ratio&limit=5"
 curl -X POST http://localhost:8082/ingredients \
   -H 'Content-Type: application/json' \
   -H 'Accept-Language: pt' \
+  -H 'Remote-Groups: food-admin' \
   -d '{"name":"Granola caseira","brand":"Cozinha","kcal":410,"protein":9.5,"carbs":63,"fat":14,"fiber":5.2}'
 ```
 
-`PATCH /ingredients/{id}` is a partial update: omitted fields keep their value, while `null` clears `brand`/`barcode` and removes a nutrient amount.
+Supplements and other items consumed by count can use a custom serving. Because nutrition is stored per 100 g, enter the label values (per pill) as the per-100 g values and declare one pill as a 100 g serving:
+
+```bash
+curl -X POST http://localhost:8082/ingredients \
+  -H 'Content-Type: application/json' \
+  -H 'Remote-Groups: food-admin' \
+  -d '{"name":"Vitamin D 1000 IU","serving_unit":"pill","serving_size":100,"kcal":2,"protein":0,"carbs":0,"fat":0}'
+```
+
+Clients can then offer "1 pill" or "2 pills" and multiply by `serving_size / 100`. `serving_unit` requires a `serving_size`.
+
+`PATCH /ingredients/{id}` is a partial update: omitted fields keep their value, while `null` clears `brand`/`barcode`/`serving_unit`/`serving_size` and removes a nutrient amount.
 
 ```bash
 curl -X PATCH http://localhost:8082/ingredients/1141 \
   -H 'Content-Type: application/json' \
+  -H 'Remote-Groups: food-admin' \
   -d '{"brand":null,"nutrients":[{"id":"sodium","amount":0.04}]}'
 ```
 
 `DELETE /ingredients/{id}` removes the ingredient, its localized names and its nutrient amounts, and answers `204 No Content` (`404` when the id is unknown):
 
 ```bash
-curl -X DELETE http://localhost:8082/ingredients/1141
+curl -X DELETE http://localhost:8082/ingredients/1141 \
+  -H 'Remote-Groups: food-admin'
 ```
 
 Deleting an imported record is permanent locally, but a later search or barcode lookup can import it again from the provider.
 
-Errors use a single JSON envelope, `{"error": "..."}`, with `400` for invalid payloads, `404` for missing ingredients, `409` for a barcode already in use, `502` when a provider fails and `503` when the database is unavailable.
+### Authorization
+
+Reads are public; create, update and delete are guarded by forward auth. The reverse proxy (Traefik, Caddy, nginx `auth_request`, Authelia, ...) authenticates the user and forwards the result as `Remote-Groups`; the API requires that header to contain `food-admin` and answers `403` otherwise. The proxy must overwrite `Remote-*` headers on every incoming request, otherwise a client could grant itself access by sending them directly.
+
+Errors use a single JSON envelope, `{"error": "..."}`, with `400` for invalid payloads, `403` for a missing admin group, `404` for missing ingredients, `409` for a barcode already in use, `502` when a provider fails and `503` when the database is unavailable.
 
 ---
 
@@ -335,7 +354,7 @@ Credentials and an example `.env` layout are in [`.env.example`](.env.example).
 src/
   main.rs              Router, handlers, OpenAPI document
   database.rs          SQLite connection tuning (WAL, mmap, ANALYZE)
-  middlewares/         Locale resolution and ETag/cache headers
+  middlewares/         Locale resolution, forward-auth guard and ETag/cache headers
   services/
     ingredients.rs     Search, detail, create and update
     nutrition.rs       Canonical nutrients, unit conversion and derivation
