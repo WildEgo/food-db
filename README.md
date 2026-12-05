@@ -261,7 +261,7 @@ Both providers are converted to one canonical vocabulary before they are stored,
 
 Open Food Facts keys are mapped onto the same ids, including monounsaturated/polyunsaturated fat, Omega-3/6/9, starch, water, the B vitamins and the common minerals. The Omega aggregates are seeded into the `nutrients` table on startup.
 
-The catalogue can be refreshed in bulk from the upstream Postgres database with the bundled `food-db-migrate` tool (see below).
+The catalogue can be refreshed in bulk from the upstream Postgres database with the bundled `food-db-migrate` tool (see below). Rows imported before a normalization rule existed can be brought in line with `food-db-repair` (see [Repairing Stale Data](#repairing-stale-data)).
 
 ---
 
@@ -315,6 +315,25 @@ Refresh the catalogue from the upstream Postgres database (the image bundles the
 docker compose run --rm -e SUPABASE_DATABASE_URL=... api food-db-migrate
 ```
 
+### Repairing Stale Data
+
+Imports normalize records as they are written, but rows stored before a normalization rule existed keep their old values, and an on-demand import never rewrites an ingredient that is already local. `food-db-repair` finds those rows and corrects them:
+
+- `kcal` of 0 while the macros allow the Atwater estimate (`protein × 4 + carbs × 4 + fat × 9`);
+- a missing or 0 `energy-kj` amount while kcal is known (`kcal × 4.184`).
+
+A macros-only zero (`water`, `salt`, supplements) is left alone, since there is nothing to derive. The command only reports by default and writes with `--fix`:
+
+```bash
+# Check the local catalogue
+python3 migration-tool/repair.py --db nutrition.db
+
+# Apply the corrections, or run it against a deployed instance
+docker compose run --rm api food-db-repair --fix
+```
+
+The database path defaults to `SQLITE_PATH` (then `nutrition.db`), so the container command reads the catalogue on the data volume.
+
 Seed an existing catalogue by copying a prepared SQLite file into the volume:
 
 ```bash
@@ -362,7 +381,7 @@ src/
     similarity.rs      Neighbour ranking and its cache
   sql/                 Query text as standalone .sql files, embedded at compile time
   entities/            SeaORM models
-migration-tool/        Postgres -> SQLite migration and schema.sql
+migration-tool/        Postgres -> SQLite migration, stale-data repair and schema.sql
 docker/                Entrypoints for the API and Litestream
 scripts/bench.sh       Latency benchmark
 ```

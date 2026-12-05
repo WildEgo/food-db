@@ -93,8 +93,8 @@ RUN python3 -m venv /opt/migrate \
     fi \
     && chown -R app:app /app/migration-tool
 
-# Both scripts on PATH: `entrypoint.sh` for the server, `food-db-migrate` for
-# one-off catalogue refreshes.
+# Scripts on PATH: `entrypoint.sh` for the server, `food-db-migrate` for
+# one-off catalogue refreshes and `food-db-repair` for stale derived data.
 COPY --chmod=755 docker/ /usr/local/bin/
 
 ENV RUST_LOG=warn,food_db=info,tower_http=info

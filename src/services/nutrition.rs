@@ -9,7 +9,8 @@
 //!   the same set of comparable numbers.
 //!
 //! Only values that are missing are derived: a number reported by the provider
-//! always wins over a calculated one.
+//! always wins over a calculated one. A reported energy of zero counts as
+//! missing, since providers use it for "not measured".
 
 use std::collections::{HashMap, HashSet};
 
@@ -970,8 +971,12 @@ pub fn standardize(
     }
 
     // Energy: prefer the provider's kcal, then kJ, then the Atwater estimate.
+    // Providers (USDA in particular) report 0 when a value was never measured,
+    // so a non-positive amount counts as missing and falls through.
+    macros.kcal = macros.kcal.filter(|kcal| *kcal > 0.0);
+
     if macros.kcal.is_none()
-        && let Some(kilojoules) = amount_of(nutrients, ENERGY_KJ)
+        && let Some(kilojoules) = amount_of(nutrients, ENERGY_KJ).filter(|kj| *kj > 0.0)
     {
         macros.kcal = Some(kilojoules / 4.184);
     }
@@ -1246,6 +1251,41 @@ mod tests {
 
         assert_eq!(macros.kcal, Some(200.0));
         assert_eq!(amount_of(&nutrients, ENERGY_KJ), Some(836.8));
+    }
+
+    #[test]
+    fn treats_zero_energy_as_missing() {
+        let defs = definitions();
+        let mut macros = Macros {
+            kcal: Some(0.0),
+            protein: Some(10.0),
+            carbs: Some(20.0),
+            fat: Some(5.0),
+            ..Default::default()
+        };
+        let mut nutrients = Vec::new();
+
+        standardize(&mut macros, &mut nutrients, &defs);
+
+        assert_eq!(macros.kcal, Some(165.0));
+        assert_eq!(amount_of(&nutrients, ENERGY_KJ), Some(690.36));
+    }
+
+    #[test]
+    fn treats_zero_kilojoules_as_missing() {
+        let defs = definitions();
+        let mut macros = Macros {
+            kcal: Some(0.0),
+            protein: Some(10.0),
+            carbs: Some(20.0),
+            fat: Some(5.0),
+            ..Default::default()
+        };
+        let mut nutrients = vec![nutrient(&defs, ENERGY_KJ, 0.0)];
+
+        standardize(&mut macros, &mut nutrients, &defs);
+
+        assert_eq!(macros.kcal, Some(165.0));
     }
 
     #[test]

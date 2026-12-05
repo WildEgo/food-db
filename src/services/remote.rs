@@ -1240,3 +1240,35 @@ async fn insert(db: &DatabaseConnection, item: &ExternalIngredient) -> Result<i6
 
     Ok(id)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// USDA Foundation records report energy as Atwater factors 957/958, not
+    /// the legacy 208 kcal number, so the macro columns are what derive it.
+    #[test]
+    fn derives_energy_for_usda_record_without_energy_kcal() {
+        let defs = NutrientDefinitions::new();
+        let amounts = vec![
+            ("204".to_owned(), Some("G".to_owned()), 1.93),
+            ("203".to_owned(), Some("G".to_owned()), 22.5),
+            ("205".to_owned(), Some("G".to_owned()), 0.0),
+            ("957".to_owned(), Some("KCAL".to_owned()), 106.0),
+            ("958".to_owned(), Some("KCAL".to_owned()), 112.0),
+        ];
+
+        let item = usda_to_ingredient(
+            2646170,
+            "Chicken, breast, boneless, skinless, raw".to_owned(),
+            None,
+            None,
+            &amounts,
+            &defs,
+        );
+
+        assert_eq!(item.name, "Chicken, breast, boneless, skinless, raw");
+        assert_eq!((item.protein, item.carbs, item.fat), (Some(22.5), Some(0.0), Some(1.93)));
+        assert_eq!(item.kcal, Some(22.5 * 4.0 + 1.93 * 9.0));
+    }
+}

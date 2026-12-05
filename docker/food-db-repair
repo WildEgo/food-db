@@ -1,0 +1,12 @@
+#!/bin/sh
+# Checks the catalogue for stale derived nutrition and repairs it.
+#
+# Available in the runtime image as `food-db-repair`, so it can run against a
+# deployed instance, e.g.
+#   docker compose run --rm api food-db-repair          # dry run
+#   docker compose run --rm api food-db-repair --fix    # apply
+#   fly ssh console -C "food-db-repair --fix"
+#
+# Uses the same SQLITE_PATH/DB defaults as the migration tool; the image's
+# working directory is /data, so it opens the deployed catalogue by default.
+exec /opt/migrate/bin/python /app/migration-tool/repair.py "$@"

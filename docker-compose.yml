@@ -12,6 +12,10 @@
 # bundles the migration tool as `food-db-migrate`; it writes to the data volume):
 #   docker compose run --rm -e SUPABASE_DATABASE_URL=... api food-db-migrate
 #
+# Checking and repairing stale derived energy (dry run without `--fix`):
+#   docker compose run --rm api food-db-repair
+#   docker compose run --rm api food-db-repair --fix
+#
 # Optional off-site backups: the `litestream` service (profile `backup`)
 # replicates the catalogue to every bucket configured in `.env` — Tigris,
 # Filebase and Supabase Storage are supported out of the box:
