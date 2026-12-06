@@ -27,6 +27,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tower-http = { version = "0.6", features = ["trace", "compression-gzip"] }
 utoipa = "5"
+db-common = { git = "https://github.com/WildEgo/db-common.git", branch = "main" }
 reqwest = { version = "0.13.5", default-features = false, features = [
     "json",
     "rustls",

@@ -1,3 +1,3 @@
-pub mod auth;
-pub mod cache;
-pub mod locale;
+//! Middleware shared with the other database APIs.
+
+pub use db_common::{auth, cache, locale};
