@@ -213,7 +213,7 @@ Deleting an imported record is permanent locally, but a later search or barcode 
 
 ### Authorization
 
-Reads are public; create, update and delete are guarded by forward auth. The reverse proxy (Traefik, Caddy, nginx `auth_request`, Authelia, ...) authenticates the user and forwards the result as `Remote-Groups`; the API requires that header to contain `food-admin` and answers `403` otherwise. The proxy must overwrite `Remote-*` headers on every incoming request, otherwise a client could grant itself access by sending them directly.
+Reads are public; create, update and delete are guarded by forward auth. The reverse proxy (Caddy with caddy-security, Traefik, nginx `auth_request`, ...) authenticates the user and forwards the result as `Remote-Groups`; the API requires that header to contain `food-admin` and answers `403` otherwise. The proxy must overwrite `Remote-*` headers on every incoming request, otherwise a client could grant itself access by sending them directly.
 
 Errors use a single JSON envelope, `{"error": "..."}`, with `400` for invalid payloads, `403` for a missing admin group, `404` for missing ingredients, `409` for a barcode already in use, `502` when a provider fails and `503` when the database is unavailable.
 
@@ -237,7 +237,29 @@ curl -H "Accept-Language: es" http://localhost:8082/ingredients?search=milk
 curl -H "Accept-Language: fr" http://localhost:8082/ingredients?search=milk
 ```
 
-Supported locales: `en`, `pt`, `es`, `fr`. The locale also selects the default language for names written by `POST`/`PATCH`; a name for a new locale is added while other translations are left alone.
+Supported locales: `en`, `pt`, `es`, `fr`. The ingredient `name` is translatable:
+a plain string is written in the request's own language (`Accept-Language`),
+while `{"i18n_key": "pt", "translation": "Leite"}` targets a specific locale.
+Send a list of those objects to write several locales in one request. Only the
+targeted translations are added or updated; the others are left alone.
+
+Add `?translations=all` to `GET /ingredients` to embed every stored name in
+each result, so a sync script can translate only the gaps instead of overwriting
+existing work:
+
+```json
+{
+  "data": [
+    {
+      "id": 1,
+      "name": "Whole Milk",
+      "translations": { "en": "Whole Milk", "pt": "Leite Inteiro" }
+    }
+  ]
+}
+```
+
+A locale that is absent has not been translated yet.
 
 ---
 

@@ -5,3 +5,5 @@ nutrition.db
 # SQLite WAL files
 nutrition.db-wal
 nutrition.db-shm
+
+/openapi.json

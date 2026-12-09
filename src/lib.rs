@@ -1,6 +1,7 @@
 pub mod database;
 pub mod entities;
 pub mod error;
+pub mod i18n;
 pub mod logging;
 pub mod middlewares;
 pub mod services;

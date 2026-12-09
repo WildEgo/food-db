@@ -16,7 +16,9 @@ use db_common::{
     locale::{Locale, locale_middleware},
 };
 use food_db::{
-    database, logging,
+    database,
+    i18n::{KeyedTranslation, LocalizedText, TranslationMode},
+    logging,
     services::{
         ingredients::{
             self, CreateIngredientRequest, FindIngredientFilter, IngredientDetailResponse,
@@ -102,6 +104,7 @@ where
         ("fiber[gte]" = Option<f64>, Query, description = "Fiber per 100 g, at least this value (`fiber[ge]` is accepted as an alias)"),
         ("sort" = Option<SortField>, Query, description = "Order by kcal, protein, carbs, fat or fiber (default: relevance, or id for a plain listing)"),
         ("order" = Option<SortOrder>, Query, description = "Sort direction: asc (default) or desc"),
+        ("translations" = Option<TranslationMode>, Query, description = "Set to `all` to embed every stored name in each ingredient"),
         ("Accept-Language" = Option<String>, Header, description = "Preferred locale: en, pt, es, fr (default en)"),
     ),
     responses(
@@ -361,7 +364,10 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
         UpdateIngredientRequest,
         UpdateNutrientRequest,
         SortField,
-        SortOrder
+        SortOrder,
+        LocalizedText,
+        KeyedTranslation,
+        TranslationMode
     )),
 )]
 struct ApiDoc;

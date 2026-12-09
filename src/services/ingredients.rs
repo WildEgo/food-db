@@ -1,12 +1,16 @@
+use std::collections::{BTreeMap, HashMap};
+
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ConnectionTrait, DatabaseBackend::Sqlite,
-    DatabaseConnection, DbErr, EntityTrait, FromQueryResult, Statement, TransactionTrait, Value,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend::Sqlite,
+    DatabaseConnection, DbErr, EntityTrait, FromQueryResult, QueryFilter, Statement,
+    TransactionTrait, Value,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::ToSchema;
 
 use crate::{
     entities::{ingredients, nutrients},
+    i18n::{LocalizedText, TranslationMode},
     services::nutrition::{NutrientCategory, NutrientId, NutrientUnit},
     sql,
     utils::{clean_food_barcode, fts_query},
@@ -40,6 +44,9 @@ pub struct FindIngredientResponse {
     /// Present only for similarity results; omitted otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub similarity_distance: Option<f64>,
+    /// Every stored name by locale, present only with `?translations=all`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub translations: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Serialize, FromQueryResult, ToSchema)]
@@ -58,7 +65,7 @@ pub struct NutrientAmount {
     pub unit: String,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct IngredientDetailResponse {
     pub id: i64,
     pub name: String,
@@ -78,6 +85,16 @@ pub struct IngredientDetailResponse {
     /// name. Every known nutrient is listed; amounts the ingredient does not
     /// report are 0.
     pub nutrients: Vec<NutrientAmount>,
+}
+
+#[derive(Debug, FromQueryResult)]
+struct IngredientNutrientRow {
+    ingredient_id: i64,
+    id: String,
+    name: String,
+    category: String,
+    amount: f64,
+    unit: String,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -142,6 +159,7 @@ impl From<IngredientRow> for FindIngredientResponse {
             serving_size: row.serving_size,
             serving_unit: row.serving_unit,
             similarity_distance: row.similarity_distance,
+            translations: None,
         }
     }
 }
@@ -161,6 +179,7 @@ impl From<IngredientDetailResponse> for FindIngredientResponse {
             serving_size: detail.serving_size,
             serving_unit: detail.serving_unit,
             similarity_distance: None,
+            translations: None,
         }
     }
 }
@@ -201,6 +220,8 @@ pub struct FindIngredientFilter {
     pub sort: Option<SortField>,
     /// Direction of [`Self::sort`]; ascending when omitted.
     pub order: Option<SortOrder>,
+    /// Set to `all` to embed every stored name in each result.
+    pub translations: Option<TranslationMode>,
 }
 
 /// One numeric filter group, written as `protein[gte]=10` in the query string.
@@ -298,6 +319,15 @@ impl FindIngredientFilter {
                 "limit" => filter.limit = Some(parse_integer("limit", &value)?),
                 "sort" => filter.sort = Some(SortField::parse(&value)?),
                 "order" => filter.order = Some(SortOrder::parse(&value)?),
+                "translations" => {
+                    let value = value.trim().to_ascii_lowercase();
+                    if value != "all" {
+                        return Err(format!(
+                            "translations: unsupported value \"{value}\", expected all"
+                        ));
+                    }
+                    filter.translations = Some(TranslationMode::All);
+                }
                 _ => filter.apply_numeric_filter(key, &value)?,
             }
         }
@@ -454,6 +484,203 @@ pub async fn find_detail_by_id(
     }))
 }
 
+/// Fetch many ingredients, each with its full nutrient breakdown, in two
+/// queries. Used when a provider page is imported, instead of reading every
+/// record back one at a time.
+pub async fn find_details_by_ids(
+    db: &DatabaseConnection,
+    locale: &str,
+    ids: &[i64],
+) -> Result<HashMap<i64, IngredientDetailResponse>, DbErr> {
+    let mut result = HashMap::new();
+    if ids.is_empty() {
+        return Ok(result);
+    }
+
+    let placeholders = (2..=ids.len() + 1)
+        .map(|index| format!("?{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut values = Vec::with_capacity(ids.len() + 1);
+    values.push(Value::from(locale));
+    values.extend(ids.iter().map(|id| Value::from(*id)));
+    let sql = sql::INGREDIENTS_BY_IDS.replace("/*IDS*/", &placeholders);
+
+    let bases = FindIngredientResponse::find_by_statement(Statement::from_sql_and_values(
+        Sqlite, sql, values,
+    ))
+    .all(db)
+    .await?;
+
+    let placeholders = (1..=ids.len())
+        .map(|index| format!("?{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let values = ids.iter().map(|id| Value::from(*id)).collect::<Vec<_>>();
+    let sql = sql::ALL_INGREDIENT_NUTRIENTS_FOR_IDS.replace("/*IDS*/", &placeholders);
+
+    let mut nutrients: HashMap<i64, Vec<NutrientAmount>> = HashMap::new();
+    for row in IngredientNutrientRow::find_by_statement(Statement::from_sql_and_values(
+        Sqlite, sql, values,
+    ))
+    .all(db)
+    .await?
+    {
+        nutrients
+            .entry(row.ingredient_id)
+            .or_default()
+            .push(NutrientAmount {
+                id: row.id,
+                name: row.name,
+                category: row.category,
+                amount: row.amount,
+                unit: row.unit,
+            });
+    }
+
+    for base in bases {
+        let nutrients = nutrients.remove(&base.id).unwrap_or_default();
+        result.insert(
+            base.id,
+            IngredientDetailResponse {
+                id: base.id,
+                name: base.name,
+                brand: base.brand,
+                barcode: base.barcode,
+                kcal: base.kcal,
+                protein: base.protein,
+                carbs: base.carbs,
+                fat: base.fat,
+                fiber: base.fiber,
+                serving_size: base.serving_size,
+                serving_unit: base.serving_unit,
+                nutrients,
+            },
+        );
+    }
+
+    Ok(result)
+}
+
+async fn insert_ingredient_locales<C: ConnectionTrait>(
+    conn: &C,
+    ingredient_id: i64,
+    names: &[(String, String)],
+) -> Result<(), DbErr> {
+    for chunk in names.chunks(MAX_WRITE_PARAMS / 3) {
+        let mut values = Vec::with_capacity(chunk.len() * 3);
+        let mut tuples = Vec::with_capacity(chunk.len());
+
+        for (locale, name) in chunk {
+            let start = values.len() + 1;
+            tuples.push(format!("(?{start}, ?{}, ?{})", start + 1, start + 2));
+            values.push(ingredient_id.into());
+            values.push(locale.as_str().into());
+            values.push(name.as_str().into());
+        }
+
+        let sql = format!(
+            "INSERT INTO ingredient_locales (ingredient_id, locale, name) VALUES {}",
+            tuples.join(", ")
+        );
+        conn.execute_raw(Statement::from_sql_and_values(Sqlite, sql, values))
+            .await?;
+    }
+    Ok(())
+}
+
+async fn upsert_ingredient_locales<C: ConnectionTrait>(
+    conn: &C,
+    ingredient_id: i64,
+    names: &[(String, String)],
+) -> Result<(), DbErr> {
+    for chunk in names.chunks(MAX_WRITE_PARAMS / 3) {
+        let mut values = Vec::with_capacity(chunk.len() * 3);
+        let mut tuples = Vec::with_capacity(chunk.len());
+
+        for (locale, name) in chunk {
+            let start = values.len() + 1;
+            tuples.push(format!("(?{start}, ?{}, ?{})", start + 1, start + 2));
+            values.push(ingredient_id.into());
+            values.push(locale.as_str().into());
+            values.push(name.as_str().into());
+        }
+
+        let sql = format!(
+            "INSERT INTO ingredient_locales (ingredient_id, locale, name)
+             VALUES {}
+             ON CONFLICT(ingredient_id, locale) DO UPDATE SET name = excluded.name",
+            tuples.join(", ")
+        );
+        conn.execute_raw(Statement::from_sql_and_values(Sqlite, sql, values))
+            .await?;
+    }
+    Ok(())
+}
+
+async fn delete_ingredient_nutrients<C: ConnectionTrait>(
+    conn: &C,
+    ingredient_id: i64,
+    nutrient_ids: &[String],
+) -> Result<(), DbErr> {
+    for chunk in nutrient_ids.chunks(MAX_WRITE_PARAMS - 1) {
+        let placeholders = (2..=chunk.len() + 1)
+            .map(|index| format!("?{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut values = Vec::with_capacity(chunk.len() + 1);
+        values.push(Value::from(ingredient_id));
+        values.extend(chunk.iter().map(|id| Value::from(id.as_str())));
+
+        let sql = format!(
+            "DELETE FROM ingredient_nutrients
+             WHERE ingredient_id = ?1 AND nutrient_id IN ({placeholders})"
+        );
+        conn.execute_raw(Statement::from_sql_and_values(Sqlite, sql, values))
+            .await?;
+    }
+    Ok(())
+}
+
+async fn insert_api_nutrients<C: ConnectionTrait>(
+    conn: &C,
+    ingredient_id: i64,
+    rows: &[(String, f64, String, i64)],
+) -> Result<(), DbErr> {
+    for chunk in rows.chunks(MAX_WRITE_PARAMS / 6) {
+        let mut values = Vec::with_capacity(chunk.len() * 6);
+        let mut tuples = Vec::with_capacity(chunk.len());
+
+        for (nutrient_id, amount, unit, sort_order) in chunk {
+            let start = values.len() + 1;
+            tuples.push(format!(
+                "(?{start}, ?{}, ?{}, ?{}, ?{}, ?{})",
+                start + 1,
+                start + 2,
+                start + 3,
+                start + 4,
+                start + 5
+            ));
+            values.push(format!("api:{ingredient_id}:{nutrient_id}").into());
+            values.push((*sort_order).into());
+            values.push(ingredient_id.into());
+            values.push(nutrient_id.as_str().into());
+            values.push(Value::Double(Some(*amount)));
+            values.push(unit.as_str().into());
+        }
+
+        let sql = format!(
+            "INSERT OR REPLACE INTO ingredient_nutrients
+                (source_record_id, sort_order, ingredient_id, nutrient_id, amount, unit)
+             VALUES {}",
+            tuples.join(", ")
+        );
+        conn.execute_raw(Statement::from_sql_and_values(Sqlite, sql, values))
+            .await?;
+    }
+    Ok(())
+}
+
 /// Runs a `SELECT COUNT(*) AS total` query.
 async fn count_rows(db: &DatabaseConnection, sql: &str, values: Vec<Value>) -> Result<i64, DbErr> {
     let stmt = Statement::from_sql_and_values(Sqlite, sql, values);
@@ -514,9 +741,12 @@ pub async fn find(
             sql::INGREDIENTS_BARCODE.replace("/*ORDER_BY*/", &filters.order_clause("i.id ASC")),
             values,
         );
-        let rows = FindIngredientResponse::find_by_statement(stmt)
+        let mut rows = FindIngredientResponse::find_by_statement(stmt)
             .all(db)
             .await?;
+        if filters.translations.is_some() {
+            attach_names(db, &mut rows).await?;
+        }
 
         return Ok(PaginatedIngredients::new(rows, total, page, per_page));
     }
@@ -579,7 +809,50 @@ pub async fn find(
         }
     };
 
+    let mut rows = rows;
+    if filters.translations.is_some() {
+        attach_names(db, &mut rows).await?;
+    }
+
     Ok(PaginatedIngredients::new(rows, total, page, per_page))
+}
+
+/// Embeds every stored name of the listed ingredients.
+async fn attach_names(
+    db: &DatabaseConnection,
+    rows: &mut [FindIngredientResponse],
+) -> Result<(), DbErr> {
+    let ids = rows.iter().map(|row| row.id).collect::<Vec<_>>();
+    if ids.is_empty() {
+        return Ok(());
+    }
+
+    let placeholders = (1..=ids.len())
+        .map(|index| format!("?{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT ingredient_id, locale, name FROM ingredient_locales \
+         WHERE ingredient_id IN ({placeholders})"
+    );
+    let values = ids.iter().map(|id| Value::from(*id)).collect::<Vec<_>>();
+
+    let mut translations: BTreeMap<i64, BTreeMap<String, String>> = BTreeMap::new();
+    for row in db
+        .query_all_raw(Statement::from_sql_and_values(Sqlite, sql, values))
+        .await?
+    {
+        let id: i64 = row.try_get("", "ingredient_id")?;
+        let locale: String = row.try_get("", "locale")?;
+        let name: String = row.try_get("", "name")?;
+        translations.entry(id).or_default().insert(locale, name);
+    }
+
+    for row in rows {
+        row.translations = translations.remove(&row.id);
+    }
+
+    Ok(())
 }
 
 /// Source tag for ingredients created through the API instead of a provider.
@@ -587,22 +860,24 @@ const CUSTOM_SOURCE: &str = "custom";
 
 const MAX_NAME_CHARS: usize = 200;
 const MAX_BRAND_CHARS: usize = 200;
-const MAX_LOCALE_CHARS: usize = 16;
 const MAX_SERVING_UNIT_CHARS: usize = 32;
+
+/// Keeps multi-row writes under SQLite's bind-variable limit.
+const MAX_WRITE_PARAMS: usize = 900;
 
 /// Payload for `POST /ingredients`. Every nutrient value is per 100 g and
 /// optional; omitted (or `null`) values are stored as `0`.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct CreateIngredientRequest {
-    /// Localized ingredient name, e.g. "Oat cookies".
-    pub name: String,
+    /// Localized ingredient name, e.g. "Oat cookies". A plain string is stored
+    /// in the request language; use `{"i18n_key": "pt", "translation": "…"}`
+    /// to target another locale.
+    pub name: LocalizedText,
     /// Brand or producer.
     pub brand: Option<String>,
     /// GTIN-8/12/13/14 barcode; the check digit is validated and 12-digit
     /// codes are stored in their 13-digit form.
     pub barcode: Option<String>,
-    /// Locale of `name`, defaults to the request's `Accept-Language`.
-    pub locale: Option<String>,
     /// Energy per 100 g, in kcal.
     pub kcal: Option<f64>,
     /// Protein per 100 g, in grams.
@@ -643,19 +918,30 @@ pub async fn create(
     default_locale: &str,
     payload: CreateIngredientRequest,
 ) -> Result<IngredientDetailResponse, CreateIngredientError> {
-    let name = payload.name.trim();
-
-    if name.is_empty() {
-        return Err(CreateIngredientError::Invalid(
-            "name must not be empty".into(),
-        ));
-    }
-
-    if name.chars().count() > MAX_NAME_CHARS {
-        return Err(CreateIngredientError::Invalid(format!(
-            "name must be at most {MAX_NAME_CHARS} characters"
-        )));
-    }
+    let names = payload
+        .name
+        .resolve_all(default_locale)
+        .map_err(CreateIngredientError::Invalid)?
+        .into_iter()
+        .map(|(locale, text)| {
+            let name = text.trim().to_owned();
+            if name.is_empty() {
+                return Err(CreateIngredientError::Invalid(
+                    "name must not be empty".into(),
+                ));
+            }
+            if name.chars().count() > MAX_NAME_CHARS {
+                return Err(CreateIngredientError::Invalid(format!(
+                    "name must be at most {MAX_NAME_CHARS} characters"
+                )));
+            }
+            Ok((locale, name))
+        })
+        .collect::<Result<Vec<_>, CreateIngredientError>>()?;
+    let locale = names
+        .first()
+        .map(|(locale, _)| locale.clone())
+        .unwrap_or_else(|| default_locale.to_owned());
 
     let brand = trim_optional(payload.brand);
     if brand
@@ -706,9 +992,6 @@ pub async fn create(
         ));
     }
 
-    let locale = normalise_locale(payload.locale.as_deref(), default_locale)
-        .map_err(CreateIngredientError::Invalid)?;
-
     let barcode = match trim_optional(payload.barcode) {
         Some(raw) => Some(clean_food_barcode(&raw, true).ok_or_else(|| {
             CreateIngredientError::Invalid(format!(
@@ -751,16 +1034,7 @@ pub async fn create(
     .insert(&txn)
     .await?;
 
-    txn.execute_raw(Statement::from_sql_and_values(
-        Sqlite,
-        sql::INSERT_INGREDIENT_LOCALE,
-        [
-            ingredient.id.into(),
-            locale.clone().into(),
-            name.to_owned().into(),
-        ],
-    ))
-    .await?;
+    insert_ingredient_locales(&txn, ingredient.id, &names).await?;
 
     txn.commit().await?;
 
@@ -782,14 +1056,11 @@ pub async fn create(
 /// removes a nutrient amount.
 #[derive(Debug, Clone, Default, Deserialize, ToSchema)]
 pub struct UpdateIngredientRequest {
-    /// New localized name. Only the row for `locale` is changed; other
-    /// translations are left alone.
+    /// New localized name. Only the row for its locale is changed; other
+    /// translations are left alone. A plain string targets the request
+    /// language, the object form targets `i18n_key`.
     #[serde(default)]
-    pub name: Option<String>,
-    /// Locale of `name`, defaults to the request's `Accept-Language`. A locale
-    /// without a name yet is added.
-    #[serde(default)]
-    pub locale: Option<String>,
+    pub name: Option<LocalizedText>,
     /// New brand; `null` or an empty string clears it.
     #[serde(default, deserialize_with = "deserialize_some")]
     #[schema(value_type = Option<String>)]
@@ -880,23 +1151,28 @@ pub async fn update(
         .await?
         .ok_or_else(|| UpdateIngredientError::NotFound(format!("Ingredient {id} not found")))?;
 
-    let name = match payload.name.as_deref().map(str::trim) {
-        Some("") => {
-            return Err(UpdateIngredientError::Invalid(
-                "name must not be empty".into(),
-            ));
-        }
-        Some(name) if name.chars().count() > MAX_NAME_CHARS => {
-            return Err(UpdateIngredientError::Invalid(format!(
-                "name must be at most {MAX_NAME_CHARS} characters"
-            )));
-        }
-        Some(name) => Some(name.to_owned()),
-        None => None,
+    let names = match payload.name.as_ref() {
+        Some(value) => value
+            .resolve_all(default_locale)
+            .map_err(UpdateIngredientError::Invalid)?
+            .into_iter()
+            .map(|(locale, text)| {
+                let name = text.trim();
+                if name.is_empty() {
+                    return Err(UpdateIngredientError::Invalid(
+                        "name must not be empty".into(),
+                    ));
+                }
+                if name.chars().count() > MAX_NAME_CHARS {
+                    return Err(UpdateIngredientError::Invalid(format!(
+                        "name must be at most {MAX_NAME_CHARS} characters"
+                    )));
+                }
+                Ok((locale, name.to_owned()))
+            })
+            .collect::<Result<Vec<_>, UpdateIngredientError>>()?,
+        None => Vec::new(),
     };
-
-    let locale = normalise_locale(payload.locale.as_deref(), default_locale)
-        .map_err(UpdateIngredientError::Invalid)?;
 
     let brand = payload.brand.map(trim_optional);
     if brand
@@ -988,7 +1264,7 @@ pub async fn update(
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let txn = db.begin().await?;
 
-    let name_changed = name.is_some();
+    let name_changed = !names.is_empty();
     let mut ingredient = ingredients::ActiveModel {
         id: Set(id),
         updated_at: Set(now),
@@ -1025,52 +1301,59 @@ pub async fn update(
 
     ingredient.update(&txn).await?;
 
-    if let Some(name) = name {
-        txn.execute_raw(Statement::from_sql_and_values(
-            Sqlite,
-            sql::UPSERT_INGREDIENT_LOCALE,
-            [id.into(), locale.clone().into(), name.clone().into()],
-        ))
-        .await?;
-    }
+    upsert_ingredient_locales(&txn, id, &names).await?;
 
     if let Some(nutrients) = payload.nutrients {
-        for (index, nutrient) in nutrients.into_iter().enumerate() {
+        // Resolve every nutrient in one query and validate the whole payload
+        // before writing anything. Duplicate ids keep their last instruction.
+        let mut ids = Vec::with_capacity(nutrients.len());
+        let mut order = Vec::with_capacity(nutrients.len());
+        for nutrient in &nutrients {
             let raw_id = nutrient.id.trim();
-
             if raw_id.is_empty() {
                 return Err(UpdateIngredientError::Invalid(
                     "nutrient id must not be empty".into(),
                 ));
             }
+            let nutrient_id = NutrientId::from_key(raw_id)
+                .map(|nutrient| nutrient.catalogue_id().to_owned())
+                .unwrap_or_else(|| raw_id.to_owned());
+            if !order.contains(&nutrient_id) {
+                order.push(nutrient_id.clone());
+            }
+            ids.push(nutrient_id);
+        }
 
-            // Clients send the descriptive key; the database is keyed by the
-            // catalogue id. A raw catalogue id keeps working for old clients.
+        let definitions = nutrients::Entity::find()
+            .filter(nutrients::Column::Id.is_in(ids.clone()))
+            .all(&txn)
+            .await?;
+        let definitions = definitions
+            .into_iter()
+            .map(|definition| (definition.id, definition.default_unit))
+            .collect::<HashMap<_, _>>();
+
+        let mut actions: HashMap<String, Option<(f64, String, i64)>> = HashMap::new();
+        for (index, nutrient) in nutrients.into_iter().enumerate() {
+            let raw_id = nutrient.id.trim();
             let nutrient_id = NutrientId::from_key(raw_id)
                 .map(|nutrient| nutrient.catalogue_id().to_owned())
                 .unwrap_or_else(|| raw_id.to_owned());
 
-            let Some(definition) = nutrients::Entity::find_by_id(nutrient_id.clone())
-                .one(&txn)
-                .await?
-            else {
+            let Some(default_unit) = definitions.get(&nutrient_id) else {
                 return Err(UpdateIngredientError::Invalid(format!(
                     "unknown nutrient id \"{raw_id}\""
                 )));
             };
 
-            txn.execute_raw(Statement::from_sql_and_values(
-                Sqlite,
-                sql::DELETE_INGREDIENT_NUTRIENT,
-                [id.into(), nutrient_id.clone().into()],
-            ))
-            .await?;
-
             // A null amount only removes the nutrient; an omitted amount is a
             // mistake rather than a removal.
             let amount = match nutrient.amount {
                 Some(Some(amount)) => amount,
-                Some(None) => continue,
+                Some(None) => {
+                    actions.insert(nutrient_id, None);
+                    continue;
+                }
                 None => {
                     return Err(UpdateIngredientError::Invalid(format!(
                         "nutrient {raw_id}: amount is required (use null to remove it)"
@@ -1091,23 +1374,23 @@ pub async fn update(
                         "nutrient {raw_id}: unit must be at most {MAX_UNIT_CHARS} characters"
                     )));
                 }
-                None => definition.default_unit,
+                None => default_unit.clone(),
             };
 
-            txn.execute_raw(Statement::from_sql_and_values(
-                Sqlite,
-                sql::INSERT_INGREDIENT_NUTRIENT,
-                [
-                    format!("api:{id}:{nutrient_id}").into(),
-                    ((index + 1) as i64).into(),
-                    id.into(),
-                    nutrient_id.into(),
-                    Value::Double(Some(amount)),
-                    unit.into(),
-                ],
-            ))
-            .await?;
+            actions.insert(nutrient_id, Some((amount, unit, (index + 1) as i64)));
         }
+
+        delete_ingredient_nutrients(&txn, id, &order).await?;
+        let inserts = order
+            .iter()
+            .filter_map(|nutrient_id| {
+                let action = actions.get(nutrient_id)?.clone();
+                action.map(|(amount, unit, sort_order)| {
+                    (nutrient_id.clone(), amount, unit, sort_order)
+                })
+            })
+            .collect::<Vec<_>>();
+        insert_api_nutrients(&txn, id, &inserts).await?;
     }
 
     txn.commit().await?;
@@ -1116,7 +1399,10 @@ pub async fn update(
     crate::services::similarity::invalidate_cache();
 
     let response_locale = if name_changed {
-        locale.as_str()
+        names
+            .first()
+            .map(|(locale, _)| locale.as_str())
+            .unwrap_or(default_locale)
     } else {
         default_locale
     };
@@ -1180,20 +1466,4 @@ fn trim_optional(value: Option<String>) -> Option<String> {
     value
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
-}
-
-fn normalise_locale(requested: Option<&str>, default: &str) -> Result<String, String> {
-    let raw = requested
-        .map(str::trim)
-        .filter(|locale| !locale.is_empty())
-        .unwrap_or(default);
-
-    let valid = raw.chars().count() <= MAX_LOCALE_CHARS
-        && raw.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-
-    if !valid {
-        return Err(format!("locale \"{raw}\" is not a valid language tag"));
-    }
-
-    Ok(raw.to_ascii_lowercase())
 }

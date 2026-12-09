@@ -4,8 +4,11 @@
 //! positional parameters (`?1`, `?2`, ...) in bind order.
 
 pub const INGREDIENT_BY_ID: &str = include_str!("ingredient_by_id.sql");
+pub const INGREDIENTS_BY_IDS: &str = include_str!("ingredients_by_ids.sql");
 pub const INGREDIENT_NUTRIENTS: &str = include_str!("ingredient_nutrients.sql");
 pub const ALL_INGREDIENT_NUTRIENTS: &str = include_str!("ingredient_nutrients_all.sql");
+pub const ALL_INGREDIENT_NUTRIENTS_FOR_IDS: &str =
+    include_str!("ingredient_nutrients_all_for_ids.sql");
 
 pub const INGREDIENTS_LIST: &str = include_str!("ingredients_list.sql");
 pub const INGREDIENTS_LIST_COUNT: &str = include_str!("ingredients_list_count.sql");

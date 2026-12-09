@@ -300,10 +300,24 @@ async fn fetch_and_import(
         ProviderQuery::Search { query, page, limit } => {
             let (items, _total) = search_providers(db, client, &query, page, limit).await?;
 
-            let mut results = Vec::with_capacity(items.len());
-
+            // Insert the new records, then read the whole page back in two
+            // queries instead of two per result.
+            let mut ids = Vec::with_capacity(items.len());
             for item in &items {
-                results.push(import_item(db, locale, item).await?);
+                let id = match item.imported_id {
+                    Some(id) => id,
+                    None => insert(db, item).await?,
+                };
+                ids.push(id);
+            }
+
+            let details = ingredients::find_details_by_ids(db, locale, &ids).await?;
+            let mut results = Vec::with_capacity(ids.len());
+            for id in ids {
+                let detail = details.get(&id).cloned().ok_or_else(|| {
+                    RemoteError::Upstream("imported ingredient could not be read back".into())
+                })?;
+                results.push(detail);
             }
 
             Ok(ImportedResults { items: results })
@@ -398,8 +412,10 @@ async fn search_providers(
     // Records without a provider id cannot be stored or addressed again.
     items.retain(|item| !item.source_id.trim().is_empty());
 
+    let imported = find_imported_ids(db, &items).await?;
     for item in &mut items {
-        item.imported_id = find_imported_id(db, item.source, &item.source_id).await?;
+        let key = (item.source.as_str().to_string(), item.source_id.clone());
+        item.imported_id = imported.get(&key).copied();
     }
 
     Ok((items, total))
@@ -1142,21 +1158,47 @@ fn upstream(error: reqwest::Error) -> RemoteError {
 // Persistence
 // ---------------------------------------------------------------------------
 
-async fn find_imported_id(
-    db: &DatabaseConnection,
-    source: ExternalSource,
-    source_id: &str,
-) -> Result<Option<i64>, DbErr> {
-    let stmt = Statement::from_sql_and_values(
-        Sqlite,
-        sql::INGREDIENT_ID_BY_SOURCE,
-        [source.as_str().into(), source_id.into()],
-    );
+/// Keeps multi-row writes under SQLite's bind-variable limit.
+const MAX_WRITE_PARAMS: usize = 900;
 
-    Ok(db
-        .query_one_raw(stmt)
+/// Local ids for every externally sourced record in the page, keyed by
+/// (source, source id), in one query.
+async fn find_imported_ids(
+    db: &DatabaseConnection,
+    items: &[ExternalIngredient],
+) -> Result<HashMap<(String, String), i64>, DbErr> {
+    let mut result = HashMap::new();
+    if items.is_empty() {
+        return Ok(result);
+    }
+
+    let mut clauses = Vec::with_capacity(items.len());
+    let mut values = Vec::with_capacity(items.len() * 2);
+    for (index, item) in items.iter().enumerate() {
+        let source_param = index * 2 + 1;
+        let id_param = index * 2 + 2;
+        clauses.push(format!(
+            "(source = ?{source_param} AND source_id = ?{id_param})"
+        ));
+        values.push(item.source.as_str().into());
+        values.push(item.source_id.clone().into());
+    }
+
+    let sql = format!(
+        "SELECT id, source, source_id FROM ingredients WHERE {}",
+        clauses.join(" OR ")
+    );
+    for row in db
+        .query_all_raw(Statement::from_sql_and_values(Sqlite, sql, values))
         .await?
-        .and_then(|row| row.try_get("", "id").ok()))
+    {
+        let id: i64 = row.try_get("", "id")?;
+        let source: String = row.try_get("", "source")?;
+        let source_id: String = row.try_get("", "source_id")?;
+        result.insert((source, source_id), id);
+    }
+
+    Ok(result)
 }
 
 /// Writes a remote record as a local ingredient, its localized name and its
@@ -1165,38 +1207,32 @@ async fn insert(db: &DatabaseConnection, item: &ExternalIngredient) -> Result<i6
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let txn = db.begin().await?;
 
-    txn.execute_raw(Statement::from_sql_and_values(
-        Sqlite,
-        sql::INSERT_INGREDIENT,
-        [
-            item.source.as_str().into(),
-            item.source_id.clone().into(),
-            Value::String(item.barcode.clone()),
-            Value::String(item.brand.clone()),
-            // Missing macros are stored as 0, never NULL, so every reader sees a
-            // number.
-            Value::Double(Some(item.kcal.unwrap_or(0.0))),
-            Value::Double(Some(item.protein.unwrap_or(0.0))),
-            Value::Double(Some(item.carbs.unwrap_or(0.0))),
-            Value::Double(Some(item.fat.unwrap_or(0.0))),
-            Value::Double(Some(item.fiber.unwrap_or(0.0))),
-            Value::Double(item.serving_size),
-            Value::String(item.serving_unit.clone()),
-            now.clone().into(),
-            now.clone().into(),
-            now.clone().into(),
-        ],
-    ))
-    .await?;
-
-    let id: i64 = txn
-        .query_one_raw(Statement::from_string(
+    let inserted = txn
+        .execute_raw(Statement::from_sql_and_values(
             Sqlite,
-            "SELECT last_insert_rowid() AS id".to_owned(),
+            sql::INSERT_INGREDIENT,
+            [
+                item.source.as_str().into(),
+                item.source_id.clone().into(),
+                Value::String(item.barcode.clone()),
+                Value::String(item.brand.clone()),
+                // Missing macros are stored as 0, never NULL, so every reader sees a
+                // number.
+                Value::Double(Some(item.kcal.unwrap_or(0.0))),
+                Value::Double(Some(item.protein.unwrap_or(0.0))),
+                Value::Double(Some(item.carbs.unwrap_or(0.0))),
+                Value::Double(Some(item.fat.unwrap_or(0.0))),
+                Value::Double(Some(item.fiber.unwrap_or(0.0))),
+                Value::Double(item.serving_size),
+                Value::String(item.serving_unit.clone()),
+                now.clone().into(),
+                now.clone().into(),
+                now.clone().into(),
+            ],
         ))
-        .await?
-        .and_then(|row| row.try_get("", "id").ok())
-        .ok_or_else(|| DbErr::RecordNotFound("last_insert_rowid".into()))?;
+        .await?;
+
+    let id = inserted.last_insert_id() as i64;
 
     txn.execute_raw(Statement::from_sql_and_values(
         Sqlite,
@@ -1209,27 +1245,45 @@ async fn insert(db: &DatabaseConnection, item: &ExternalIngredient) -> Result<i6
     ))
     .await?;
 
-    for (index, nutrient) in item.nutrients.iter().enumerate() {
-        let record_id = format!(
-            "{}:{}:{}",
-            item.source.as_str(),
-            item.source_id,
-            nutrient.id
-        );
+    let rows_per_statement = MAX_WRITE_PARAMS / 6;
+    for (chunk_index, chunk) in item.nutrients.chunks(rows_per_statement).enumerate() {
+        let mut values = Vec::with_capacity(chunk.len() * 6);
+        let mut tuples = Vec::with_capacity(chunk.len());
 
-        txn.execute_raw(Statement::from_sql_and_values(
-            Sqlite,
-            sql::INSERT_INGREDIENT_NUTRIENT,
-            [
-                record_id.into(),
-                ((index + 1) as i64).into(),
-                id.into(),
-                nutrient.id.clone().into(),
-                Value::Double(Some(nutrient.amount)),
-                nutrient.unit.clone().into(),
-            ],
-        ))
-        .await?;
+        for (offset, nutrient) in chunk.iter().enumerate() {
+            let start = values.len() + 1;
+            tuples.push(format!(
+                "(?{start}, ?{}, ?{}, ?{}, ?{}, ?{})",
+                start + 1,
+                start + 2,
+                start + 3,
+                start + 4,
+                start + 5
+            ));
+            values.push(
+                format!(
+                    "{}:{}:{}",
+                    item.source.as_str(),
+                    item.source_id,
+                    nutrient.id
+                )
+                .into(),
+            );
+            values.push(((chunk_index * rows_per_statement + offset + 1) as i64).into());
+            values.push(id.into());
+            values.push(nutrient.id.clone().into());
+            values.push(Value::Double(Some(nutrient.amount)));
+            values.push(nutrient.unit.clone().into());
+        }
+
+        let sql = format!(
+            "INSERT OR REPLACE INTO ingredient_nutrients
+                (source_record_id, sort_order, ingredient_id, nutrient_id, amount, unit)
+             VALUES {}",
+            tuples.join(", ")
+        );
+        txn.execute_raw(Statement::from_sql_and_values(Sqlite, sql, values))
+            .await?;
     }
 
     txn.commit().await?;
@@ -1268,7 +1322,10 @@ mod tests {
         );
 
         assert_eq!(item.name, "Chicken, breast, boneless, skinless, raw");
-        assert_eq!((item.protein, item.carbs, item.fat), (Some(22.5), Some(0.0), Some(1.93)));
+        assert_eq!(
+            (item.protein, item.carbs, item.fat),
+            (Some(22.5), Some(0.0), Some(1.93))
+        );
         assert_eq!(item.kcal, Some(22.5 * 4.0 + 1.93 * 9.0));
     }
 }
