@@ -259,6 +259,7 @@ async fn delete_ingredient(
         ("page" = Option<i64>, Query, description = "1-based page number (default 1)"),
         ("limit" = Option<i64>, Query, description = "Page size (default 20, max 100)"),
         ("mode" = Option<SimilarityMode>, Query, description = "ratio: macro share of calories (default); total: absolute kcal/protein/carbs/fat"),
+        ("generic" = Option<bool>, Query, description = "Only rank USDA (generic) foods, excluding branded and custom records"),
         ("Accept-Language" = Option<String>, Header, description = "Preferred locale: en, pt, es, fr (default en)"),
     ),
     responses(
@@ -283,6 +284,7 @@ async fn similar_ingredients(
             id,
             locale.as_str(),
             params.mode.unwrap_or_default(),
+            params.generic.unwrap_or(false),
             params.page.unwrap_or(1),
             params.limit.unwrap_or(20),
         )
@@ -295,6 +297,7 @@ pub struct SimilarParams {
     pub page: Option<i64>,
     pub limit: Option<i64>,
     pub mode: Option<SimilarityMode>,
+    pub generic: Option<bool>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]

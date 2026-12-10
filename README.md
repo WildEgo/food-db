@@ -146,15 +146,16 @@ curl "http://localhost:8082/ingredients?search=7622202323102"
 
 Endpoint: `GET /ingredients/{id}/similar`
 
-Query parameters: `mode`, `page`, `limit`.
+Query parameters: `mode`, `generic`, `page`, `limit`.
 
 - `ratio` (default): compares the share of calories supplied by protein, carbs and fat. Ignores portion size, so two foods with the same macro split score `0.0` even if their energy density differs.
 - `total`: compares absolute kcal, protein, carbs and fat per 100 g, weighting protein and fat above kcal and carbs.
+- `generic=true`: ranks only USDA (generic) foods, excluding Open Food Facts branded records and custom entries. Pagination totals reflect the filtered set.
 
 Lower `similarity_distance` means more similar. Results are cached in memory for 5 minutes and the whole cache is invalidated whenever records are imported or edited.
 
 ```bash
-curl "http://localhost:8082/ingredients/1141/similar?mode=ratio&limit=5"
+curl "http://localhost:8082/ingredients/1141/similar?mode=ratio&generic=true&limit=5"
 ```
 
 ```json

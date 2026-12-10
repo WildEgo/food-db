@@ -53,6 +53,7 @@ struct CacheKey {
     page: i64,
     per_page: i64,
     locale: String,
+    usda_only: bool,
 }
 
 fn cache() -> &'static Mutex<HashMap<CacheKey, (Instant, SimilarResponse)>> {
@@ -89,12 +90,17 @@ fn store_result(key: CacheKey, response: &SimilarResponse) {
 }
 
 /// Compute the total number of comparable ingredients for a reference ingredient
-/// (all comparable ingredients except the reference itself).
-pub async fn count_similar(db: &DatabaseConnection, ingredient_id: i32) -> Result<i64, DbErr> {
+/// (all comparable ingredients except the reference itself). When `usda_only`
+/// is set, only USDA (generic) foods are counted.
+pub async fn count_similar(
+    db: &DatabaseConnection,
+    ingredient_id: i32,
+    usda_only: bool,
+) -> Result<i64, DbErr> {
     let stmt = Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
         sql::SIMILAR_INGREDIENTS_COUNT,
-        [ingredient_id.into()],
+        [ingredient_id.into(), (usda_only as i64).into()],
     );
     let row = db.query_one_raw(stmt).await?;
 
@@ -111,6 +117,7 @@ pub async fn find_similar(
     ingredient_id: i32,
     locale: &str,
     mode: SimilarityMode,
+    usda_only: bool,
     page: i64,
     per_page: i64,
 ) -> Result<SimilarResponse, DbErr> {
@@ -127,15 +134,23 @@ pub async fn find_similar(
         page,
         per_page,
         locale: locale.to_string(),
+        usda_only,
     };
 
     if let Some(cached) = cached_result(&key) {
-        tracing::debug!(ingredient_id, ?mode, page, per_page, "similarity cache hit");
+        tracing::debug!(
+            ingredient_id,
+            ?mode,
+            usda_only,
+            page,
+            per_page,
+            "similarity cache hit"
+        );
 
         return Ok(cached);
     }
 
-    let total = count_similar(db, ingredient_id).await?;
+    let total = count_similar(db, ingredient_id, usda_only).await?;
 
     let query = match mode {
         SimilarityMode::Ratio => sql::SIMILAR_INGREDIENTS_RATIO,
@@ -151,6 +166,7 @@ pub async fn find_similar(
             ingredient_id.into(),
             per_page.into(),
             offset.into(),
+            (usda_only as i64).into(),
         ],
     );
 

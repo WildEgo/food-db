@@ -2,7 +2,7 @@
 -- protein, carbs and fat. Ignores portion size / energy density, so equal macro
 -- splits score 0.0 even when the kcal differ; kcal only breaks ties.
 -- Parameters: ?1 reference ingredient id, ?2 locale, ?3 reference id to skip,
---             ?4 limit, ?5 offset
+--             ?4 limit, ?5 offset, ?6 USDA-only flag (1/0)
 WITH reference AS (
     SELECT
         kcal,
@@ -46,6 +46,7 @@ SELECT
 FROM ingredients i
 CROSS JOIN reference r
 WHERE i.id != ?3
+  AND (?6 = 0 OR i.source = 'usda')
   AND i.kcal > 0
   AND i.protein IS NOT NULL
   AND i.carbs IS NOT NULL

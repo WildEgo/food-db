@@ -2,7 +2,7 @@
 -- fat per 100g, weighted towards protein and fat. Each delta is normalized
 -- against a floor so small values cannot blow up the distance.
 -- Parameters: ?1 reference ingredient id, ?2 locale, ?3 reference id to skip,
---             ?4 limit, ?5 offset
+--             ?4 limit, ?5 offset, ?6 USDA-only flag (1/0)
 WITH reference AS (
     SELECT
         kcal,
@@ -44,6 +44,7 @@ SELECT
 FROM ingredients i
 CROSS JOIN reference r
 WHERE i.id != ?3
+  AND (?6 = 0 OR i.source = 'usda')
   AND i.kcal > 0
   AND i.protein IS NOT NULL
   AND i.carbs IS NOT NULL
