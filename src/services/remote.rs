@@ -24,6 +24,7 @@ use tokio::{
     task::JoinSet,
 };
 use tracing::{debug, warn};
+use utoipa::ToSchema;
 
 use crate::{
     services::{
@@ -107,7 +108,7 @@ pub enum RemoteError {
     Db(#[from] DbErr),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub enum ExternalSource {
     #[serde(rename = "openfoodfacts")]
     OpenFoodFacts,
@@ -462,6 +463,195 @@ pub async fn lookup(
     };
 
     Ok(item)
+}
+
+// ---------------------------------------------------------------------------
+// Batch lookup
+// ---------------------------------------------------------------------------
+
+/// The most distinct references one batch lookup accepts. A client syncing a
+/// large export collects its unique references and sends them a page at a time,
+/// so the cap bounds both the latency and the provider burst of one request.
+pub const MAX_BATCH_REFERENCES: usize = 20;
+
+/// How many references a batch resolves at the same time. A reference missing
+/// locally costs one provider round trip, so a few run together.
+const BATCH_CONCURRENCY: usize = 5;
+
+/// One catalogue reference, in the shape the old export used: an
+/// `ingredient_source` and an `ingredient_source_id`.
+#[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
+pub struct BatchReference {
+    /// `openfoodfacts` for a barcode or `usda` for an FDC id.
+    pub source: ExternalSource,
+    /// Barcode for `openfoodfacts`, FDC id for `usda`.
+    pub id: String,
+}
+
+/// The body of a batch lookup: up to [`MAX_BATCH_REFERENCES`] distinct references.
+#[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
+pub struct BatchLookupRequest {
+    pub items: Vec<BatchReference>,
+}
+
+/// A reference that resolved to a stored ingredient, with its local id.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct BatchFoundIngredient {
+    /// The provider that was asked.
+    pub source: ExternalSource,
+    /// The reference as it was sent.
+    pub id: String,
+    pub ingredient: IngredientDetailResponse,
+}
+
+/// Why a reference could not be resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchMissStatus {
+    /// Neither the database nor the provider has the reference.
+    NotFound,
+    /// The reference is not a valid barcode or FDC id.
+    Invalid,
+    /// The provider failed for this reference; the others still answer.
+    Error,
+}
+
+/// A reference that could not be resolved, and why.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct BatchMissingReference {
+    /// The provider that was asked.
+    pub source: ExternalSource,
+    /// The reference as it was sent.
+    pub id: String,
+    pub status: BatchMissStatus,
+    /// What went wrong, for an invalid reference or a provider failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// The answer for a whole batch. Both lists keep the order they were sent in, so
+/// a client can walk its own rows once and look each reference up.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct BatchLookupResponse {
+    /// References that resolved to a stored ingredient.
+    pub ingredients: Vec<BatchFoundIngredient>,
+    /// References that could not be resolved.
+    pub missing: Vec<BatchMissingReference>,
+    /// How many distinct references the batch carried.
+    pub requested: usize,
+}
+
+/// Drops repeated references, keeping the first of each, so a client can send
+/// every row of an export and still pay one lookup per food.
+pub fn unique_references(items: Vec<BatchReference>) -> Vec<BatchReference> {
+    let mut seen = HashMap::new();
+    let mut unique = Vec::new();
+
+    for item in items {
+        let key = (
+            item.source.as_str().to_string(),
+            item.id.trim().to_lowercase(),
+        );
+        if seen.insert(key, ()).is_none() {
+            unique.push(item);
+        }
+    }
+
+    unique
+}
+
+/// Resolves many references in one request. A record already imported answers
+/// from the database without a provider call; a local miss is fetched from the
+/// provider and imported, so the caller gets a stable local id for every food it
+/// can sync.
+pub async fn lookup_batch(
+    db: &DatabaseConnection,
+    client: &Client,
+    locale: &str,
+    references: Vec<BatchReference>,
+) -> BatchLookupResponse {
+    let requested = references.len();
+    let mut results: Vec<Option<Resolved>> = (0..requested).map(|_| None).collect();
+    let semaphore = Arc::new(Semaphore::new(BATCH_CONCURRENCY));
+    let mut tasks = JoinSet::new();
+
+    for (index, reference) in references.iter().cloned().enumerate() {
+        let db = db.clone();
+        let client = client.clone();
+        let locale = locale.to_string();
+        let semaphore = Arc::clone(&semaphore);
+
+        tasks.spawn(async move {
+            let _permit = semaphore.acquire_owned().await;
+            (
+                index,
+                resolve_reference(&db, &client, &locale, reference).await,
+            )
+        });
+    }
+
+    while let Some(joined) = tasks.join_next().await {
+        if let Ok((index, result)) = joined {
+            results[index] = Some(result);
+        }
+    }
+
+    let mut ingredients = Vec::new();
+    let mut missing = Vec::new();
+
+    for (index, resolved) in results.into_iter().enumerate() {
+        let reference = &references[index];
+        let id = reference.id.trim().to_string();
+
+        // A task that did not report back still leaves a row the client can see.
+        match resolved.unwrap_or(Resolved::Missing(
+            BatchMissStatus::Error,
+            Some("the lookup did not finish".into()),
+        )) {
+            Resolved::Found(ingredient) => ingredients.push(BatchFoundIngredient {
+                source: reference.source,
+                id,
+                ingredient,
+            }),
+            Resolved::Missing(status, message) => missing.push(BatchMissingReference {
+                source: reference.source,
+                id,
+                status,
+                message,
+            }),
+        }
+    }
+
+    BatchLookupResponse {
+        ingredients,
+        missing,
+        requested,
+    }
+}
+
+/// The outcome of one reference, before it is split into the two answer lists.
+enum Resolved {
+    Found(IngredientDetailResponse),
+    Missing(BatchMissStatus, Option<String>),
+}
+
+async fn resolve_reference(
+    db: &DatabaseConnection,
+    client: &Client,
+    locale: &str,
+    reference: BatchReference,
+) -> Resolved {
+    match lookup(db, client, locale, reference.source, reference.id.trim()).await {
+        Ok(Some(item)) => match import_item(db, locale, &item).await {
+            Ok(ingredient) => Resolved::Found(ingredient),
+            Err(err) => Resolved::Missing(BatchMissStatus::Error, Some(err.to_string())),
+        },
+        Ok(None) => Resolved::Missing(BatchMissStatus::NotFound, None),
+        Err(RemoteError::BadRequest(message)) => {
+            Resolved::Missing(BatchMissStatus::Invalid, Some(message))
+        }
+        Err(err) => Resolved::Missing(BatchMissStatus::Error, Some(err.to_string())),
+    }
 }
 
 /// Rebuilds an already imported record from `nutrition.db` in the same shape

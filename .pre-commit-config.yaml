@@ -1,0 +1,43 @@
+# Checks that run before a commit is created. Install them once per clone with:
+#
+#     pre-commit install
+#
+# which installs both hook types declared below. The commit stage is fast
+# (lockfile, formatting, lints); the test suite runs before a push.
+default_install_hook_types: [pre-commit, pre-push]
+
+repos:
+  - repo: local
+    hooks:
+      # Catches a damaged Cargo.lock before it reaches a cold build, e.g. a
+      # checksum truncated by a bad merge ("unable to verify that `httparse
+      # v1.10.1` is the same as when the lockfile was generated").
+      - id: cargo-lockfile
+        name: Cargo.lock checksums match crates.io
+        entry: python3 scripts/check_lockfile.py
+        language: system
+        files: ^Cargo\.lock$
+        pass_filenames: false
+
+      - id: cargo-fmt
+        name: cargo fmt
+        entry: cargo fmt --all --check
+        language: system
+        files: \.rs$
+        pass_filenames: false
+
+      # --locked also fails when Cargo.toml and Cargo.lock disagree.
+      - id: cargo-clippy
+        name: cargo clippy
+        entry: cargo clippy --locked -- -D warnings
+        language: system
+        files: ^(src|tests|migration)/.*\.rs$|^Cargo\.(toml|lock)$
+        pass_filenames: false
+
+      - id: cargo-test
+        name: cargo test
+        entry: cargo test --locked
+        language: system
+        files: ^(src|tests|migration)/.*\.rs$|^Cargo\.(toml|lock)$
+        pass_filenames: false
+        stages: [pre-push]

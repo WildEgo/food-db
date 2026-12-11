@@ -6,7 +6,7 @@ use axum::{
     extract::{FromRequestParts, Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     response::{IntoResponse, Redirect, Response},
-    routing::get,
+    routing::{get, post},
 };
 use db_common::{
     auth::{self, AuthConfig},
@@ -25,7 +25,10 @@ use food_db::{
             PaginatedIngredients, SortField, SortOrder, UpdateIngredientRequest,
             UpdateNutrientRequest,
         },
-        remote,
+        remote::{
+            self, BatchFoundIngredient, BatchLookupRequest, BatchLookupResponse, BatchMissStatus,
+            BatchMissingReference, MAX_BATCH_REFERENCES,
+        },
         similarity::{self, SimilarResponse, SimilarityMode},
     },
 };
@@ -50,8 +53,10 @@ struct AppState {
 /// visible without a benchmark run.
 const SLOW_REQUEST: Duration = Duration::from_millis(100);
 
-/// Only users in this forward-auth group may mutate ingredients.
-const AUTH: AuthConfig = AuthConfig::new("food-admin");
+/// Only users in this forward-auth group may mutate ingredients. The batch
+/// lookup uses `POST` only because it carries a list, and it never edits an
+/// ingredient by hand, so it stays open to readers like the search endpoints.
+const AUTH: AuthConfig = AuthConfig::new("food-admin").allow_public_post(&["/ingredients/batch"]);
 
 /// Only ingredient reads are cacheable; health and docs are not.
 const CACHE: CacheConfig = CacheConfig::only(&["/ingredients"]);
@@ -186,6 +191,44 @@ async fn get_ingredient(
         .await?
         .map(Json)
         .ok_or_else(|| ApiError::not_found().with_detail(format!("Ingredient {id} not found")))
+}
+
+#[utoipa::path(
+    post,
+    path = "/ingredients/batch",
+    operation_id = "ingredients.batch",
+    description = "Resolve up to 20 distinct catalogue references at once. A reference already imported answers from the database; a local miss is fetched from the provider and imported, so each food comes back with its local id.",
+    tag = "Ingredients",
+    request_body = BatchLookupRequest,
+    params(
+        ("Accept-Language" = Option<String>, Header, description = "Preferred locale: en, pt, es, fr (default en)"),
+    ),
+    responses(
+        (status = 200, description = "Two lists: the references that resolved to a stored ingredient, and the ones that did not with their reason. Both keep the order sent", body = BatchLookupResponse),
+        (status = 400, description = "The list is empty or carries more than 20 distinct references"),
+    ),
+)]
+#[axum::debug_handler]
+async fn lookup_ingredients(
+    State(state): State<Arc<AppState>>,
+    locale: Locale,
+    ApiJson(payload): ApiJson<BatchLookupRequest>,
+) -> Result<Json<BatchLookupResponse>, ApiError> {
+    let references = remote::unique_references(payload.items);
+
+    if references.is_empty() {
+        return Err(ApiError::bad_request().with_detail("Send at least one reference"));
+    }
+    if references.len() > MAX_BATCH_REFERENCES {
+        return Err(ApiError::bad_request().with_detail(format!(
+            "A batch takes at most {MAX_BATCH_REFERENCES} distinct references, got {}",
+            references.len()
+        )));
+    }
+
+    Ok(Json(
+        remote::lookup_batch(&state.db, &state.http, locale.as_str(), references).await,
+    ))
 }
 
 #[utoipa::path(
@@ -359,6 +402,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
         update_ingredient,
         delete_ingredient,
         similar_ingredients,
+        lookup_ingredients,
         health
     ),
     components(schemas(
@@ -370,7 +414,12 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
         SortOrder,
         LocalizedText,
         KeyedTranslation,
-        TranslationMode
+        TranslationMode,
+        BatchLookupRequest,
+        BatchLookupResponse,
+        BatchFoundIngredient,
+        BatchMissingReference,
+        BatchMissStatus
     )),
 )]
 struct ApiDoc;
@@ -420,6 +469,7 @@ async fn main() -> Result<()> {
             "/ingredients",
             get(find_ingredients).post(create_ingredient),
         )
+        .route("/ingredients/batch", post(lookup_ingredients))
         .route(
             "/ingredients/{id}",
             get(get_ingredient)

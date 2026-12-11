@@ -23,6 +23,7 @@ A high-performance nutrition and ingredient service built on **Axum**, **SeaORM*
 | `GET` | `/health` | Liveness and database readiness check |
 | `GET` | `/ingredients` | Search, filter, sort and paginate ingredients (fetches unknown barcodes/searches from the providers) |
 | `POST` | `/ingredients` | Create a custom ingredient |
+| `POST` | `/ingredients/batch` | Resolve up to 20 distinct barcode/FDC references at once, importing the missing ones |
 | `GET` | `/ingredients/{id}` | Get an ingredient with its full nutrient breakdown |
 | `PATCH` | `/ingredients/{id}` | Partially update an ingredient, its name or its nutrient amounts |
 | `DELETE` | `/ingredients/{id}` | Delete an ingredient with its localized names and nutrient amounts |
@@ -141,6 +142,54 @@ curl "http://localhost:8082/ingredients?search=7622202323102"
 ```
 
 ---
+
+## Batch Lookup
+
+Endpoint: `POST /ingredients/batch`
+
+Resolves many catalogue references in one request, for clients that sync a large export.
+Each reference is an `ingredient_source` and `ingredient_source_id` pair: `openfoodfacts` with a
+barcode, or `usda` with an FDC id. Both fields are required.
+
+The request takes at most **20 distinct references**; repeats are dropped before the limit is
+counted, so a client can send every row it has. A record already imported answers from the
+database; a local miss is fetched from the provider and imported, so every food comes back with
+its local id. The answer has two lists, both in the order sent: `ingredients` for the references
+that resolved, and `missing` for the rest with `not_found`, `invalid` or `error`. One bad
+reference never fails the batch.
+
+```bash
+curl -X POST http://localhost:8082/ingredients/batch \
+  -H 'Content-Type: application/json' \
+  -d '{"items": [
+        {"source": "openfoodfacts", "id": "3017620422003"},
+        {"source": "usda", "id": "170903"}
+      ]}'
+```
+
+```json
+{
+  "requested": 2,
+  "ingredients": [
+    {
+      "source": "openfoodfacts",
+      "id": "3017620422003",
+      "ingredient": { "id": 1589, "name": "Nutella", "kcal": 539.0, "nutrients": [] }
+    }
+  ],
+  "missing": [
+    {
+      "source": "usda",
+      "id": "170903",
+      "status": "error",
+      "message": "USDA search requires the USDA_API_KEY environment variable"
+    }
+  ]
+}
+```
+
+A POST is used only because the request carries a list; the endpoint only reads and imports
+catalogue records, so it needs no admin group.
 
 ## Similar Ingredients
 
