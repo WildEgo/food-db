@@ -18,7 +18,7 @@ use crate::{
 
 pub async fn get_by_id(
     db: &DatabaseConnection,
-    id: i32,
+    id: i64,
 ) -> Result<Option<ingredients::Model>, DbErr> {
     ingredients::Entity::find_by_id(id).one(db).await
 }

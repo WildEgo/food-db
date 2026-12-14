@@ -66,10 +66,12 @@ CREATE INDEX IF NOT EXISTS idx_ingredient_locales_locale
 CREATE INDEX IF NOT EXISTS idx_ingredients_barcode
     ON ingredients(barcode);
 
--- Covering index for the similarity endpoints: they filter on the macro
--- columns and score on the same values, so the scan never reads table rows.
-CREATE INDEX IF NOT EXISTS idx_ingredients_macros
-    ON ingredients(kcal, protein, carbs, fat);
+-- Covering index for the similarity endpoints: the ranked CTE reads the macro
+-- columns plus id and source, so the scan never reads table rows. Partial on
+-- the rows the queries accept (kcal > 0).
+CREATE INDEX IF NOT EXISTS idx_ingredients_similarity
+    ON ingredients(kcal, protein, carbs, fat, source, id)
+    WHERE kcal > 0;
 
 CREATE INDEX IF NOT EXISTS idx_ingredient_nutrients_nutrient
     ON ingredient_nutrients(nutrient_id, amount);

@@ -33,7 +33,7 @@ pub enum SimilarityMode {
 /// can render `similarity_distance` with the right meaning.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct SimilarResponse {
-    pub reference_id: i32,
+    pub reference_id: i64,
     pub mode: SimilarityMode,
     pub data: Vec<FindIngredientResponse>,
     pub pagination: PaginationMeta,
@@ -48,7 +48,7 @@ const CACHE_CAPACITY: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CacheKey {
-    ingredient_id: i32,
+    ingredient_id: i64,
     mode: u8,
     page: i64,
     per_page: i64,
@@ -82,8 +82,16 @@ fn store_result(key: CacheKey, response: &SimilarResponse) {
         return;
     };
 
-    if cache.len() >= CACHE_CAPACITY {
-        cache.clear();
+    // Drop expired pages first, then evict only the oldest entry when still at
+    // capacity, instead of throwing every cached neighbour list away.
+    cache.retain(|_, (stored_at, _)| stored_at.elapsed() < CACHE_TTL);
+    if cache.len() >= CACHE_CAPACITY
+        && let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, (stored_at, _))| *stored_at)
+            .map(|(key, _)| key.clone())
+    {
+        cache.remove(&oldest);
     }
 
     cache.insert(key, (Instant::now(), response.clone()));
@@ -94,7 +102,7 @@ fn store_result(key: CacheKey, response: &SimilarResponse) {
 /// is set, only USDA (generic) foods are counted.
 pub async fn count_similar(
     db: &DatabaseConnection,
-    ingredient_id: i32,
+    ingredient_id: i64,
     usda_only: bool,
 ) -> Result<i64, DbErr> {
     let stmt = Statement::from_sql_and_values(
@@ -114,7 +122,7 @@ pub async fn count_similar(
 /// [`SimilarityMode`]. Lower `similarity_distance` means more similar.
 pub async fn find_similar(
     db: &DatabaseConnection,
-    ingredient_id: i32,
+    ingredient_id: i64,
     locale: &str,
     mode: SimilarityMode,
     usda_only: bool,

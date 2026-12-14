@@ -1,13 +1,14 @@
-use db_common::database::{analyze_if_needed, sqlite_options};
+use db_common::database::sqlite_options;
 use sea_orm::{ConnectionTrait, Database, DatabaseBackend, DatabaseConnection, DbErr, Statement};
 use tracing::info;
 
 pub async fn connect() -> Result<DatabaseConnection, DbErr> {
-    let db = Database::connect(sqlite_options("sqlite://nutrition.db?mode=rwc")).await?;
+    let database_url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "sqlite://nutrition.db?mode=rwc".to_string());
+    let db = Database::connect(sqlite_options(&database_url)).await?;
 
     ensure_canonical_nutrients(&db).await?;
     ensure_ingredient_columns(&db).await?;
-    analyze_if_needed(&db).await?;
 
     Ok(db)
 }
@@ -63,6 +64,15 @@ const INGREDIENT_COLUMNS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Index changes that keep an existing database in step with `schema.sql`.
+/// The similarity endpoints scan the macro columns plus id and source, so the
+/// narrow macro index is replaced by a covering partial one.
+const INGREDIENT_INDEXES: &[&str] = &[
+    "DROP INDEX IF EXISTS idx_ingredients_macros",
+    "CREATE INDEX IF NOT EXISTS idx_ingredients_similarity \
+     ON ingredients(kcal, protein, carbs, fat, source, id) WHERE kcal > 0",
+];
+
 async fn ensure_ingredient_columns(db: &DatabaseConnection) -> Result<(), DbErr> {
     // A database without the schema is initialized by the container entrypoint;
     // leaving it untouched here keeps the existing first-request failure mode.
@@ -99,6 +109,14 @@ async fn ensure_ingredient_columns(db: &DatabaseConnection) -> Result<(), DbErr>
         .await?;
 
         info!(column = *column, "added ingredients column");
+    }
+
+    for ddl in INGREDIENT_INDEXES {
+        db.execute_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            (*ddl).to_owned(),
+        ))
+        .await?;
     }
 
     Ok(())

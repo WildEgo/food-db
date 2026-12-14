@@ -293,6 +293,7 @@ async fn fetch_and_import(
             };
 
             let ingredient = import_item(db, locale, &item).await?;
+            optimize_planner_stats(db).await;
 
             Ok(ImportedResults {
                 items: vec![ingredient],
@@ -321,6 +322,8 @@ async fn fetch_and_import(
                 results.push(detail);
             }
 
+            optimize_planner_stats(db).await;
+
             Ok(ImportedResults { items: results })
         }
     }
@@ -334,6 +337,14 @@ fn refresh_in_background(
     locale: &str,
     query: ProviderQuery,
 ) {
+    // Each refresh holds a database connection, so a burst of distinct queries
+    // must not spawn unbounded tasks. A saturated pool simply skips the
+    // refresh: it is opportunistic anyway.
+    let Ok(slot) = background_refresh_slots().clone().try_acquire_owned() else {
+        debug!("background refresh already saturated");
+        return;
+    };
+
     let key = query.cache_key(locale);
 
     if !claim_refresh(&key) {
@@ -346,6 +357,7 @@ fn refresh_in_background(
     let label = query.label();
 
     tokio::spawn(async move {
+        let _slot = slot;
         debug!(query = %label, "refreshing external results in the background");
 
         match fetch_and_import(&db, &client, &locale, query).await {
@@ -358,6 +370,15 @@ fn refresh_in_background(
             Err(err) => warn!(query = %label, error = %err, "background refresh failed"),
         }
     });
+}
+
+/// Background provider refreshes allowed at once.
+const MAX_BACKGROUND_REFRESHES: usize = 2;
+
+fn background_refresh_slots() -> &'static Arc<Semaphore> {
+    static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+    SLOTS.get_or_init(|| Arc::new(Semaphore::new(MAX_BACKGROUND_REFRESHES)))
 }
 
 /// How long a query is left alone after a provider lookup, so repeated requests
@@ -595,6 +616,7 @@ pub async fn lookup_batch(
             results[index] = Some(result);
         }
     }
+    optimize_planner_stats(db).await;
 
     let mut ingredients = Vec::new();
     let mut missing = Vec::new();
@@ -1347,6 +1369,15 @@ fn upstream(error: reqwest::Error) -> RemoteError {
 // ---------------------------------------------------------------------------
 // Persistence
 // ---------------------------------------------------------------------------
+
+/// Refreshes the planner statistics after a bulk import. `PRAGMA optimize` is
+/// cheap when nothing changed; the pool's `optimize_on_close` only runs at
+/// shutdown, which leaves statistics stale for the rest of the process.
+async fn optimize_planner_stats(db: &DatabaseConnection) {
+    let _ = db
+        .execute_raw(Statement::from_string(Sqlite, "PRAGMA optimize".to_owned()))
+        .await;
+}
 
 /// Keeps multi-row writes under SQLite's bind-variable limit.
 const MAX_WRITE_PARAMS: usize = 900;
