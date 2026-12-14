@@ -789,13 +789,15 @@ dependencies = [
 [[package]]
 name = "db-common"
 version = "0.1.0"
-source = "git+https://github.com/WildEgo/db-common.git?branch=main#eb69afe7e17c40d9c70db5db25abd0546be30696"
+source = "git+https://github.com/WildEgo/db-common.git?branch=main#2bdec75d4021f1f70c970343b2a9bb7449bf16cd"
 dependencies = [
  "axum",
  "sea-orm",
  "serde",
  "serde_json",
+ "thiserror",
  "tokio",
+ "tower-http",
  "tracing",
  "tracing-subscriber",
  "utoipa",
