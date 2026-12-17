@@ -23,6 +23,7 @@ A high-performance nutrition and ingredient service built on **Axum**, **SeaORM*
 | `GET` | `/health` | Liveness and database readiness check |
 | `GET` | `/ingredients` | Search, filter, sort and paginate ingredients (fetches unknown barcodes/searches from the providers) |
 | `POST` | `/ingredients` | Create a custom ingredient |
+| `GET` | `/ingredients/lookup` | Look up one Open Food Facts product by barcode (`source=openfoodfacts&id=<barcode>`) or one USDA item by FDC id (`source=usda&id=<fdc_id>`) |
 | `POST` | `/ingredients/batch` | Resolve up to 20 distinct barcode/FDC references at once, importing the missing ones |
 | `GET` | `/ingredients/{id}` | Get an ingredient with its full nutrient breakdown |
 | `PATCH` | `/ingredients/{id}` | Partially update an ingredient, its name or its nutrient amounts |
@@ -139,6 +140,10 @@ curl "http://localhost:8082/ingredients?sort=fiber&order=desc"
 
 # Barcode lookup
 curl "http://localhost:8082/ingredients?search=7622202323102"
+
+# Exact provider lookup: an Open Food Facts barcode or a USDA FDC id
+curl "http://localhost:8082/ingredients/lookup?source=openfoodfacts&id=7622202323102"
+curl "http://localhost:8082/ingredients/lookup?source=usda&id=170903"
 ```
 
 ---

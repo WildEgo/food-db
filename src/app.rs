@@ -11,7 +11,7 @@ use crate::{
         },
         remote::{
             self, BatchFoundIngredient, BatchLookupRequest, BatchLookupResponse, BatchMissStatus,
-            BatchMissingReference, MAX_BATCH_REFERENCES,
+            BatchMissingReference, ExternalSource, MAX_BATCH_REFERENCES,
         },
         similarity::{self, SimilarResponse, SimilarityMode},
     },
@@ -232,6 +232,55 @@ async fn lookup_ingredients(
     ))
 }
 
+/// Parameters for an exact provider lookup by source and provider id.
+#[derive(Debug, Deserialize)]
+pub struct SourceLookupParams {
+    /// `openfoodfacts` with a barcode, or `usda` with an FDC id.
+    pub source: ExternalSource,
+    /// Barcode for Open Food Facts or FDC id for USDA.
+    pub id: String,
+}
+
+#[utoipa::path(
+    get,
+    path = "/ingredients/lookup",
+    operation_id = "ingredients.lookup",
+    description = "Look up one specific open-food-facts product by its barcode or one usda item by its FDC id. A local hit answers directly; a local miss is fetched from the provider and imported.",
+    tag = "Ingredients",
+    params(
+        ("source" = ExternalSource, Query, description = "Provider: openfoodfacts or usda"),
+        ("id" = String, Query, description = "Barcode for openfoodfacts, FDC id for usda"),
+        ("Accept-Language" = Option<String>, Header, description = "Preferred locale: en, pt, es, fr (default en)"),
+    ),
+    responses(
+        (status = 200, description = "The matching ingredient with every known nutrient", body = IngredientDetailResponse),
+        (status = 400, description = "The source or provider id is invalid"),
+        (status = 404, description = "The provider has no item with that id"),
+        (status = 502, description = "The external provider failed"),
+    ),
+)]
+#[axum::debug_handler]
+async fn lookup_ingredient_by_source(
+    State(state): State<Arc<AppState>>,
+    locale: Locale,
+    ApiQuery(params): ApiQuery<SourceLookupParams>,
+) -> Result<Json<IngredientDetailResponse>, ApiError> {
+    let id = params.id.trim();
+    if id.is_empty() {
+        return Err(ApiError::bad_request().with_detail("Send a barcode or USDA FDC id in id"));
+    }
+
+    remote::lookup_one(&state.db, &state.http, locale.as_str(), params.source, id)
+        .await?
+        .map(Json)
+        .ok_or_else(|| {
+            ApiError::not_found().with_detail(format!(
+                "No {} ingredient found for id {id}",
+                params.source.as_str()
+            ))
+        })
+}
+
 #[utoipa::path(
     patch,
     path = "/ingredients/{id}",
@@ -374,6 +423,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
         update_ingredient,
         delete_ingredient,
         similar_ingredients,
+        lookup_ingredient_by_source,
         lookup_ingredients,
         health
     ),
@@ -451,6 +501,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(find_ingredients).post(create_ingredient),
         )
         .route("/ingredients/batch", post(lookup_ingredients))
+        .route("/ingredients/lookup", get(lookup_ingredient_by_source))
         .route(
             "/ingredients/{id}",
             get(get_ingredient)

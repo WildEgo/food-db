@@ -486,6 +486,24 @@ pub async fn lookup(
     Ok(item)
 }
 
+/// Resolves one provider reference, importing it when the provider has it.
+/// Returns `None` when the reference is valid but neither local nor the provider knows it.
+pub async fn lookup_one(
+    db: &DatabaseConnection,
+    client: &Client,
+    locale: &str,
+    source: ExternalSource,
+    external_id: &str,
+) -> Result<Option<IngredientDetailResponse>, RemoteError> {
+    let Some(item) = lookup(db, client, locale, source, external_id).await? else {
+        return Ok(None);
+    };
+
+    let ingredient = import_item(db, locale, &item).await?;
+    optimize_planner_stats(db).await;
+    Ok(Some(ingredient))
+}
+
 // ---------------------------------------------------------------------------
 // Batch lookup
 // ---------------------------------------------------------------------------
