@@ -18,10 +18,10 @@ pub async fn connect() -> Result<DatabaseConnection, DbErr> {
 }
 
 const SCHEMA_STATEMENTS: &[&str] = &[
-    r#"CREATE EXTENSION IF NOT EXISTS unaccent"#,
+    r#"CREATE EXTENSION IF NOT EXISTS unaccent SCHEMA public"#,
     r#"CREATE OR REPLACE FUNCTION immutable_unaccent(text)
         RETURNS text AS $$
-            SELECT public.unaccent('public.unaccent', $1);
+            SELECT public.unaccent('public.unaccent'::regdictionary, $1);
         $$ LANGUAGE sql IMMUTABLE PARALLEL SAFE STRICT"#,
     r#"CREATE TABLE IF NOT EXISTS ingredients (
         id BIGSERIAL PRIMARY KEY,
