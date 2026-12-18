@@ -26,8 +26,7 @@ RUN set -eux; \
     fi; \
     printf '%s' "$target" > /build/rust-target
 
-# Linker and C compiler for the cross-compiled target (sqlite is compiled from
-# source by libsqlite3-sys). Ignored when building natively.
+# Linker and C compiler for the cross-compiled target. Ignored when building natively.
 ENV CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc \
     CC_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-gcc \
     AR_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-ar
@@ -59,16 +58,13 @@ FROM debian:bookworm-slim AS runtime
 ARG TARGETARCH
 
 # ca-certificates: outbound HTTPS to Open Food Facts / USDA.
-# sqlite3: first-boot schema creation in the entrypoint.
 # curl: container healthcheck.
 # python3: runs the bundled migration tool (`food-db-migrate`).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates curl sqlite3 python3 python3-venv \
+        ca-certificates curl python3 python3-venv \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 10001 --create-home --home-dir /app app \
-    && mkdir -p /data \
-    && chown app:app /data
+    && useradd --system --uid 10001 --create-home --home-dir /app app
 
 COPY --from=builder /build/food-db /usr/local/bin/food-db
 
@@ -99,9 +95,7 @@ COPY --chmod=755 docker/ /usr/local/bin/
 
 ENV RUST_LOG=warn,food_db=info,tower_http=info
 
-# The API opens `sqlite://nutrition.db` relative to the working directory, so
-# the working directory is the data volume.
-WORKDIR /data
+WORKDIR /app
 USER app
 
 EXPOSE 8082

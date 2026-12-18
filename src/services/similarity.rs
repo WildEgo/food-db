@@ -106,7 +106,7 @@ pub async fn count_similar(
     usda_only: bool,
 ) -> Result<i64, DbErr> {
     let stmt = Statement::from_sql_and_values(
-        DatabaseBackend::Sqlite,
+        DatabaseBackend::Postgres,
         sql::SIMILAR_INGREDIENTS_COUNT,
         [ingredient_id.into(), (usda_only as i64).into()],
     );
@@ -166,7 +166,7 @@ pub async fn find_similar(
     };
 
     let statement = Statement::from_sql_and_values(
-        DatabaseBackend::Sqlite,
+        DatabaseBackend::Postgres,
         query,
         [
             ingredient_id.into(),

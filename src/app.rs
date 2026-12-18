@@ -467,7 +467,6 @@ pub async fn run() -> Result<()> {
     db_common::logging::init("food_db");
 
     let db = database::connect().await?;
-    db_common::database::spawn_analyze_if_needed(db.clone());
 
     // Open Food Facts asks for a descriptive user agent; USDA only needs the
     // API key it gets from the environment per request. Providers are

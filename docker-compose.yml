@@ -1,52 +1,46 @@
-# Deployment: `docker compose up -d --build`
+# Standalone deployment: `docker compose up -d --build`
 #
-# The API listens on 8082 (override with PORT) and keeps the SQLite catalogue in
-# the `food-db-data` volume, so imported ingredients survive restarts and
-# redeploys. The schema is created automatically on first start.
-#
-# Optional: set USDA_API_KEY in a `.env` file next to this file (or in the
-# environment) to enable USDA FoodData Central results. Without it searches are
-# served by Open Food Facts only.
-#
-# Refreshing the catalogue from the upstream Postgres database (the image
-# bundles the migration tool as `food-db-migrate`; it writes to the data volume):
-#   docker compose run --rm -e SUPABASE_DATABASE_URL=... api food-db-migrate
-#
-# Checking and repairing stale derived energy (dry run without `--fix`):
-#   docker compose run --rm api food-db-repair
-#   docker compose run --rm api food-db-repair --fix
-#
-# Optional off-site backups: the `litestream` service (profile `backup`)
-# replicates the catalogue to every bucket configured in `.env` — Tigris,
-# Filebase and Supabase Storage are supported out of the box:
-#   docker compose --profile backup up -d
-# Restore into the volume (the API must be stopped, or it keeps writing; note
-# --no-deps, otherwise `run` starts the API again through depends_on):
-#   docker compose stop api
-#   docker compose --profile backup run --rm --no-deps litestream restore filebase
-#   docker compose start api
-#
-# Seeding an existing catalogue: stop the stack and copy a prepared SQLite file
-# into the volume, e.g.
-#   docker compose down
-#   docker run --rm -v food-db_food-db-data:/data -v "$PWD:/src" debian:bookworm-slim \
-#     cp /src/nutrition.db /data/nutrition.db
-#   docker compose up -d
+# The API listens on 8082 (override with PORT) and stores its catalogue in
+# PostgreSQL (`food` database). The schema is created automatically on first start.
 name: food-db
 
 services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-food}
+    volumes:
+      - food-pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-food}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   api:
     build:
       context: .
     image: food-db:latest
     restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
     ports:
       - "${PORT:-8082}:8082"
     environment:
+      PORT: "8082"
+      DATABASE_URL: ${DATABASE_URL:-postgres://postgres:postgres@postgres:5432/food}
       USDA_API_KEY: ${USDA_API_KEY:-}
       RUST_LOG: ${RUST_LOG:-warn,food_db=info,tower_http=info}
-    volumes:
-      - food-db-data:/data
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8082/health"]
       interval: 30s
@@ -59,40 +53,5 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # Optional: replicates /data/nutrition.db to each configured destination.
-  # Litestream allows one replica per database, so every destination runs as
-  # its own process inside this container (see docker/litestream-entrypoint.sh).
-  litestream:
-    profiles: ["backup"]
-    image: litestream/litestream:0.5
-    restart: unless-stopped
-    depends_on:
-      api:
-        condition: service_healthy
-    # Same uid as the API, so it can read the WAL and checkpoint the database.
-    user: "10001:10001"
-    entrypoint: ["/bin/bash", "/opt/food-db/litestream-entrypoint.sh"]
-    volumes:
-      - food-db-data:/data
-      - ./docker:/opt/food-db:ro
-    environment:
-      DB_PATH: /data/nutrition.db
-      LITESTREAM_DESTINATIONS: ${LITESTREAM_DESTINATIONS:-tigris filebase supabase}
-      TIGRIS_ACCESS_KEY_ID: ${TIGRIS_ACCESS_KEY_ID:-}
-      TIGRIS_SECRET_ACCESS_KEY: ${TIGRIS_SECRET_ACCESS_KEY:-}
-      TIGRIS_BUCKET: ${TIGRIS_BUCKET:-}
-      FILEBASE_ACCESS_KEY_ID: ${FILEBASE_ACCESS_KEY_ID:-}
-      FILEBASE_SECRET_ACCESS_KEY: ${FILEBASE_SECRET_ACCESS_KEY:-}
-      FILEBASE_BUCKET: ${FILEBASE_BUCKET:-}
-      SUPABASE_ACCESS_KEY_ID: ${SUPABASE_ACCESS_KEY_ID:-}
-      SUPABASE_SECRET_ACCESS_KEY: ${SUPABASE_SECRET_ACCESS_KEY:-}
-      SUPABASE_BUCKET: ${SUPABASE_BUCKET:-}
-      SUPABASE_ENDPOINT: ${SUPABASE_ENDPOINT:-}
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
-
 volumes:
-  food-db-data:
+  food-pg-data:

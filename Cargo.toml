@@ -10,7 +10,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 scalar_api_reference = { version = "0.2", features = ["axum"] }
 
 sea-orm = { version = "2", features = [
-    "sqlx-sqlite",
+    "sqlx-postgres",
     "runtime-tokio-rustls",
     "macros",
 ] }

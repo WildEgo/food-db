@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend::Sqlite,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend::Postgres,
     DatabaseConnection, DbErr, EntityTrait, FromQueryResult, QueryFilter, Statement,
     TransactionTrait, Value,
 };
@@ -449,7 +449,7 @@ pub async fn find_by_id(
     id: i64,
 ) -> Result<Option<FindIngredientResponse>, DbErr> {
     let stmt =
-        Statement::from_sql_and_values(Sqlite, sql::INGREDIENT_BY_ID, [locale.into(), id.into()]);
+        Statement::from_sql_and_values(Postgres, sql::INGREDIENT_BY_ID, [locale.into(), id.into()]);
     FindIngredientResponse::find_by_statement(stmt)
         .one(db)
         .await
@@ -465,7 +465,7 @@ pub async fn find_detail_by_id(
         return Ok(None);
     };
 
-    let stmt = Statement::from_sql_and_values(Sqlite, sql::ALL_INGREDIENT_NUTRIENTS, [id.into()]);
+    let stmt = Statement::from_sql_and_values(Postgres, sql::ALL_INGREDIENT_NUTRIENTS, [id.into()]);
     let nutrients = NutrientAmount::find_by_statement(stmt).all(db).await?;
 
     Ok(Some(IngredientDetailResponse {
@@ -498,7 +498,7 @@ pub async fn find_details_by_ids(
     }
 
     let placeholders = (2..=ids.len() + 1)
-        .map(|index| format!("?{index}"))
+        .map(|index| format!("${index}"))
         .collect::<Vec<_>>()
         .join(", ");
     let mut values = Vec::with_capacity(ids.len() + 1);
@@ -507,13 +507,13 @@ pub async fn find_details_by_ids(
     let sql = sql::INGREDIENTS_BY_IDS.replace("/*IDS*/", &placeholders);
 
     let bases = FindIngredientResponse::find_by_statement(Statement::from_sql_and_values(
-        Sqlite, sql, values,
+        Postgres, sql, values,
     ))
     .all(db)
     .await?;
 
     let placeholders = (1..=ids.len())
-        .map(|index| format!("?{index}"))
+        .map(|index| format!("${index}"))
         .collect::<Vec<_>>()
         .join(", ");
     let values = ids.iter().map(|id| Value::from(*id)).collect::<Vec<_>>();
@@ -521,7 +521,7 @@ pub async fn find_details_by_ids(
 
     let mut nutrients: HashMap<i64, Vec<NutrientAmount>> = HashMap::new();
     for row in IngredientNutrientRow::find_by_statement(Statement::from_sql_and_values(
-        Sqlite, sql, values,
+        Postgres, sql, values,
     ))
     .all(db)
     .await?
@@ -573,7 +573,7 @@ async fn insert_ingredient_locales<C: ConnectionTrait>(
 
         for (locale, name) in chunk {
             let start = values.len() + 1;
-            tuples.push(format!("(?{start}, ?{}, ?{})", start + 1, start + 2));
+            tuples.push(format!("(${start}, ${}, ${})", start + 1, start + 2));
             values.push(ingredient_id.into());
             values.push(locale.as_str().into());
             values.push(name.as_str().into());
@@ -583,7 +583,7 @@ async fn insert_ingredient_locales<C: ConnectionTrait>(
             "INSERT INTO ingredient_locales (ingredient_id, locale, name) VALUES {}",
             tuples.join(", ")
         );
-        conn.execute_raw(Statement::from_sql_and_values(Sqlite, sql, values))
+        conn.execute_raw(Statement::from_sql_and_values(Postgres, sql, values))
             .await?;
     }
     Ok(())
@@ -600,7 +600,7 @@ async fn upsert_ingredient_locales<C: ConnectionTrait>(
 
         for (locale, name) in chunk {
             let start = values.len() + 1;
-            tuples.push(format!("(?{start}, ?{}, ?{})", start + 1, start + 2));
+            tuples.push(format!("(${start}, ${}, ${})", start + 1, start + 2));
             values.push(ingredient_id.into());
             values.push(locale.as_str().into());
             values.push(name.as_str().into());
@@ -612,7 +612,7 @@ async fn upsert_ingredient_locales<C: ConnectionTrait>(
              ON CONFLICT(ingredient_id, locale) DO UPDATE SET name = excluded.name",
             tuples.join(", ")
         );
-        conn.execute_raw(Statement::from_sql_and_values(Sqlite, sql, values))
+        conn.execute_raw(Statement::from_sql_and_values(Postgres, sql, values))
             .await?;
     }
     Ok(())
@@ -625,7 +625,7 @@ async fn delete_ingredient_nutrients<C: ConnectionTrait>(
 ) -> Result<(), DbErr> {
     for chunk in nutrient_ids.chunks(MAX_WRITE_PARAMS - 1) {
         let placeholders = (2..=chunk.len() + 1)
-            .map(|index| format!("?{index}"))
+            .map(|index| format!("${index}"))
             .collect::<Vec<_>>()
             .join(", ");
         let mut values = Vec::with_capacity(chunk.len() + 1);
@@ -634,9 +634,9 @@ async fn delete_ingredient_nutrients<C: ConnectionTrait>(
 
         let sql = format!(
             "DELETE FROM ingredient_nutrients
-             WHERE ingredient_id = ?1 AND nutrient_id IN ({placeholders})"
+             WHERE ingredient_id = $1 AND nutrient_id IN ({placeholders})"
         );
-        conn.execute_raw(Statement::from_sql_and_values(Sqlite, sql, values))
+        conn.execute_raw(Statement::from_sql_and_values(Postgres, sql, values))
             .await?;
     }
     Ok(())
@@ -654,7 +654,7 @@ async fn insert_api_nutrients<C: ConnectionTrait>(
         for (nutrient_id, amount, unit, sort_order) in chunk {
             let start = values.len() + 1;
             tuples.push(format!(
-                "(?{start}, ?{}, ?{}, ?{}, ?{}, ?{})",
+                "(${start}, ${}, ${}, ${}, ${}, ${})",
                 start + 1,
                 start + 2,
                 start + 3,
@@ -670,12 +670,18 @@ async fn insert_api_nutrients<C: ConnectionTrait>(
         }
 
         let sql = format!(
-            "INSERT OR REPLACE INTO ingredient_nutrients
+            "INSERT INTO ingredient_nutrients
                 (source_record_id, sort_order, ingredient_id, nutrient_id, amount, unit)
-             VALUES {}",
+             VALUES {}
+             ON CONFLICT (source_record_id) DO UPDATE SET
+                sort_order = EXCLUDED.sort_order,
+                ingredient_id = EXCLUDED.ingredient_id,
+                nutrient_id = EXCLUDED.nutrient_id,
+                amount = EXCLUDED.amount,
+                unit = EXCLUDED.unit",
             tuples.join(", ")
         );
-        conn.execute_raw(Statement::from_sql_and_values(Sqlite, sql, values))
+        conn.execute_raw(Statement::from_sql_and_values(Postgres, sql, values))
             .await?;
     }
     Ok(())
@@ -683,7 +689,7 @@ async fn insert_api_nutrients<C: ConnectionTrait>(
 
 /// Runs a `SELECT COUNT(*) AS total` query.
 async fn count_rows(db: &DatabaseConnection, sql: &str, values: Vec<Value>) -> Result<i64, DbErr> {
-    let stmt = Statement::from_sql_and_values(Sqlite, sql, values);
+    let stmt = Statement::from_sql_and_values(Postgres, sql, values);
     let row = db.query_one_raw(stmt).await?;
 
     Ok(row
@@ -737,7 +743,7 @@ pub async fn find(
         ];
         values.extend(nutrient_values.iter().cloned());
         let stmt = Statement::from_sql_and_values(
-            Sqlite,
+            Postgres,
             sql::INGREDIENTS_BARCODE.replace("/*ORDER_BY*/", &filters.order_clause("i.id ASC")),
             values,
         );
@@ -764,7 +770,7 @@ pub async fn find(
             ];
             values.extend(nutrient_values.iter().cloned());
             let stmt = Statement::from_sql_and_values(
-                Sqlite,
+                Postgres,
                 sql::INGREDIENTS_SEARCH.replace(
                     "/*ORDER_BY*/",
                     &filters.order_clause("m.score ASC, i.id ASC"),
@@ -797,7 +803,7 @@ pub async fn find(
             let mut values: Vec<Value> = vec![locale.into(), brand, per_page.into(), offset.into()];
             values.extend(nutrient_values.iter().cloned());
             let stmt = Statement::from_sql_and_values(
-                Sqlite,
+                Postgres,
                 sql::INGREDIENTS_LIST.replace("/*ORDER_BY*/", &filters.order_clause("i.id ASC")),
                 values,
             );
@@ -828,7 +834,7 @@ async fn attach_names(
     }
 
     let placeholders = (1..=ids.len())
-        .map(|index| format!("?{index}"))
+        .map(|index| format!("${index}"))
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
@@ -839,7 +845,7 @@ async fn attach_names(
 
     let mut translations: BTreeMap<i64, BTreeMap<String, String>> = BTreeMap::new();
     for row in db
-        .query_all_raw(Statement::from_sql_and_values(Sqlite, sql, values))
+        .query_all_raw(Statement::from_sql_and_values(Postgres, sql, values))
         .await?
     {
         let id: i64 = row.try_get("", "ingredient_id")?;
@@ -1438,8 +1444,8 @@ async fn barcode_taken_by_other(
     id: i64,
 ) -> Result<bool, DbErr> {
     let stmt = Statement::from_sql_and_values(
-        Sqlite,
-        "SELECT 1 FROM ingredients WHERE barcode = ?1 AND id != ?2 LIMIT 1",
+        Postgres,
+        "SELECT 1 FROM ingredients WHERE barcode = $1 AND id != $2 LIMIT 1",
         [barcode.to_owned().into(), id.into()],
     );
 
@@ -1448,8 +1454,8 @@ async fn barcode_taken_by_other(
 
 async fn barcode_exists(db: &DatabaseConnection, barcode: &str) -> Result<bool, DbErr> {
     let stmt = Statement::from_sql_and_values(
-        Sqlite,
-        "SELECT 1 FROM ingredients WHERE barcode = ?1 LIMIT 1",
+        Postgres,
+        "SELECT 1 FROM ingredients WHERE barcode = $1 LIMIT 1",
         [barcode.to_owned().into()],
     );
 

@@ -13,7 +13,7 @@ use std::{
 
 use reqwest::{Client, StatusCode};
 use sea_orm::{
-    ConnectionTrait, DatabaseBackend::Sqlite, DatabaseConnection, DbErr, FromQueryResult,
+    ConnectionTrait, DatabaseBackend::Postgres, DatabaseConnection, DbErr, FromQueryResult,
     Statement, TransactionTrait, Value,
 };
 use serde::{Deserialize, Serialize};
@@ -720,7 +720,7 @@ async fn local_ingredient(
     source_id: &str,
 ) -> Result<Option<ExternalIngredient>, DbErr> {
     let stmt = Statement::from_sql_and_values(
-        Sqlite,
+        Postgres,
         sql::INGREDIENT_BY_SOURCE,
         [locale.into(), source.as_str().into(), source_id.into()],
     );
@@ -729,7 +729,8 @@ async fn local_ingredient(
         return Ok(None);
     };
 
-    let stmt = Statement::from_sql_and_values(Sqlite, sql::INGREDIENT_NUTRIENTS, [local.id.into()]);
+    let stmt =
+        Statement::from_sql_and_values(Postgres, sql::INGREDIENT_NUTRIENTS, [local.id.into()]);
     let nutrients = ingredients::NutrientAmount::find_by_statement(stmt)
         .all(db)
         .await?
@@ -1288,7 +1289,7 @@ async fn nutrient_definitions(
 ) -> Result<&'static NutrientDefinitions, DbErr> {
     NUTRIENT_DEFINITIONS
         .get_or_try_init(|| async {
-            let stmt = Statement::from_string(Sqlite, sql::NUTRIENT_DEFINITIONS.to_owned());
+            let stmt = Statement::from_string(Postgres, sql::NUTRIENT_DEFINITIONS.to_owned());
             let definitions = NutrientDefinition::find_by_statement(stmt).all(db).await?;
 
             Ok::<_, DbErr>(
@@ -1393,7 +1394,10 @@ fn upstream(error: reqwest::Error) -> RemoteError {
 /// shutdown, which leaves statistics stale for the rest of the process.
 async fn optimize_planner_stats(db: &DatabaseConnection) {
     let _ = db
-        .execute_raw(Statement::from_string(Sqlite, "PRAGMA optimize".to_owned()))
+        .execute_raw(Statement::from_string(
+            Postgres,
+            "ANALYZE ingredients".to_owned(),
+        ))
         .await;
 }
 
@@ -1417,7 +1421,7 @@ async fn find_imported_ids(
         let source_param = index * 2 + 1;
         let id_param = index * 2 + 2;
         clauses.push(format!(
-            "(source = ?{source_param} AND source_id = ?{id_param})"
+            "(source = ${source_param} AND source_id = ${id_param})"
         ));
         values.push(item.source.as_str().into());
         values.push(item.source_id.clone().into());
@@ -1428,7 +1432,7 @@ async fn find_imported_ids(
         clauses.join(" OR ")
     );
     for row in db
-        .query_all_raw(Statement::from_sql_and_values(Sqlite, sql, values))
+        .query_all_raw(Statement::from_sql_and_values(Postgres, sql, values))
         .await?
     {
         let id: i64 = row.try_get("", "id")?;
@@ -1447,8 +1451,8 @@ async fn insert(db: &DatabaseConnection, item: &ExternalIngredient) -> Result<i6
     let txn = db.begin().await?;
 
     let inserted = txn
-        .execute_raw(Statement::from_sql_and_values(
-            Sqlite,
+        .query_one_raw(Statement::from_sql_and_values(
+            Postgres,
             sql::INSERT_INGREDIENT,
             [
                 item.source.as_str().into(),
@@ -1469,12 +1473,13 @@ async fn insert(db: &DatabaseConnection, item: &ExternalIngredient) -> Result<i6
                 now.clone().into(),
             ],
         ))
-        .await?;
+        .await?
+        .ok_or_else(|| DbErr::Custom("INSERT ingredients did not return id".into()))?;
 
-    let id = inserted.last_insert_id() as i64;
+    let id: i64 = inserted.try_get("", "id")?;
 
     txn.execute_raw(Statement::from_sql_and_values(
-        Sqlite,
+        Postgres,
         sql::INSERT_INGREDIENT_LOCALE,
         [
             id.into(),
@@ -1492,7 +1497,7 @@ async fn insert(db: &DatabaseConnection, item: &ExternalIngredient) -> Result<i6
         for (offset, nutrient) in chunk.iter().enumerate() {
             let start = values.len() + 1;
             tuples.push(format!(
-                "(?{start}, ?{}, ?{}, ?{}, ?{}, ?{})",
+                "(${start}, ${}, ${}, ${}, ${}, ${})",
                 start + 1,
                 start + 2,
                 start + 3,
@@ -1516,12 +1521,18 @@ async fn insert(db: &DatabaseConnection, item: &ExternalIngredient) -> Result<i6
         }
 
         let sql = format!(
-            "INSERT OR REPLACE INTO ingredient_nutrients
+            "INSERT INTO ingredient_nutrients
                 (source_record_id, sort_order, ingredient_id, nutrient_id, amount, unit)
-             VALUES {}",
+             VALUES {}
+             ON CONFLICT (source_record_id) DO UPDATE SET
+                sort_order = EXCLUDED.sort_order,
+                ingredient_id = EXCLUDED.ingredient_id,
+                nutrient_id = EXCLUDED.nutrient_id,
+                amount = EXCLUDED.amount,
+                unit = EXCLUDED.unit",
             tuples.join(", ")
         );
-        txn.execute_raw(Statement::from_sql_and_values(Sqlite, sql, values))
+        txn.execute_raw(Statement::from_sql_and_values(Postgres, sql, values))
             .await?;
     }
 
